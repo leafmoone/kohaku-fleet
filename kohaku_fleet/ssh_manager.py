@@ -5,6 +5,7 @@ import binascii
 import csv
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,8 +36,8 @@ from .models import (
     text_value,
     username,
 )
-from .runtime_env import ssh_environment
-from .vault import atomic_write, ensure_private_dir, redact, restrict_windows_acl
+from .runtime_env import node_ssh_environment
+from .vault import Vault, atomic_write, ensure_private_dir, redact, restrict_windows_acl
 
 LOG = logging.getLogger(__name__)
 _INCLUDE = "Include ~/.ssh/config.d/kohaku-fleet.conf"
@@ -44,8 +46,14 @@ _AUTH_TIMEOUT = 25
 _CHANNEL_TIMEOUT = 25
 _STDERR_LIMIT = 128 * 1024
 _PROBE = (
-    "echo __KF_OK__ && (nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu "
-    "--format=csv,noheader,nounits 2>/dev/null || true)"
+    "echo __KF_OK__; "
+    "if command -v nvidia-smi >/dev/null 2>&1; then echo __KF_KIND__=NVIDIA; "
+    "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; "
+    "elif command -v hy-smi >/dev/null 2>&1; then echo __KF_KIND__=HYGON; "
+    "hy-smi --showproductname --showmeminfo vram --json 2>/dev/null || hy-smi --showproductname 2>/dev/null || hy-smi 2>/dev/null; "
+    "elif command -v rocm-smi >/dev/null 2>&1; then echo __KF_KIND__=ROCM; "
+    "rocm-smi --showproductname --showmeminfo vram --json 2>/dev/null || rocm-smi --showproductname 2>/dev/null; "
+    "else echo __KF_KIND__=NONE; fi; true"
 )
 _GPU = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+/-]{0,90}")
 _PUBTYPE = re.compile(
@@ -66,6 +74,8 @@ class Bootstrap:
     identity: str
     key_authorized: bool
     synced_vars: tuple[str, ...]
+    env_synced: bool
+    detail: str
 
 
 def _tokens(text: str) -> list[str]:
@@ -152,7 +162,7 @@ def render_config(scope: Scope, fleet: Fleet) -> str:
                 f"    Port {node.port}",
                 f"    User {node.user}",
                 f"    HostKeyAlias {fingerprint_alias(scope, node.alias)}",
-                "    StrictHostKeyChecking accept-new",
+                f"    StrictHostKeyChecking {'yes' if node.password_auth else 'accept-new'}",
                 "    ServerAliveInterval 30",
                 "    ServerAliveCountMax 3",
             )
@@ -161,7 +171,17 @@ def render_config(scope: Scope, fleet: Fleet) -> str:
             lines.extend(
                 (
                     f"    IdentityFile {_quote_config(_identity(scope, node.identity_file).as_posix())}",
-                    "    IdentitiesOnly yes",
+                )
+            )
+            if not node.password_auth:
+                lines.append("    IdentitiesOnly yes")
+        if node.password_auth:
+            lines.extend(
+                (
+                    "    PreferredAuthentications publickey,keyboard-interactive,password",
+                    "    NumberOfPasswordPrompts 1",
+                    "    GlobalKnownHostsFile none",
+                    "    VerifyHostKeyDNS no",
                 )
             )
         if node.proxy_jump:
@@ -468,25 +488,152 @@ def _gpu_summary(output: str) -> tuple[str, str]:
     )
 
 
-def probe_node(scope: Scope, fleet: Fleet, node: Node) -> Probe:
-    scope.require_ssh()
+def _accelerator_summary(kind: str, output: str) -> tuple[str, str]:
+    if kind == "NVIDIA":
+        return _gpu_summary(output)
+    if kind not in ("HYGON", "ROCM"):
+        return "", ""
+
+    def model(value: object) -> str:
+        value = str(value).strip()
+        dcu = re.search(
+            r"\b(?:DCU[ -]+)?((?:K|Z)\d{3}[A-Z0-9_\-]*)\b", value, re.IGNORECASE
+        )
+        if kind == "HYGON" and dcu:
+            return f"Hygon DCU {dcu[1].upper()}"
+        if (
+            not value
+            or not _GPU.fullmatch(value)
+            or value.lower() in ("n/a", "unknown")
+        ):
+            return ""
+        return value
+
     try:
-        args = ssh_args(scope, node) + [
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=6",
-            node.alias,
-            _PROBE,
-        ]
+        rows = json.loads(output)
+    except ValueError:
+        rows = {}
+    cards = (
+        rows.items()
+        if isinstance(rows, dict)
+        else enumerate(rows)
+        if isinstance(rows, list)
+        else ()
+    )
+    names: Counter[str] = Counter()
+    memory = []
+    for card, row in cards:
+        if not isinstance(row, dict) or (
+            isinstance(card, str)
+            and not re.fullmatch(
+                r"(?:card|gpu|dcu|device)[ _-]*\d+|\d+", card, re.IGNORECASE
+            )
+        ):
+            continue
+        fields = {str(k).lower(): v for k, v in row.items()}
+        name = next(
+            (
+                name
+                for k in (
+                    "card model",
+                    "card series",
+                    "product name",
+                    "device name",
+                    "name",
+                )
+                if (name := model(fields.get(k, "")))
+            ),
+            "",
+        )
+        if not name:
+            continue
+        names[name] += 1
+        try:
+            used = int(fields["vram total used memory (b)"])
+            total = int(fields["vram total memory (b)"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if 0 <= used <= total and total > 0:
+            memory.append((used, total))
+    if not names:
+        detected = {}
+        for line in output.splitlines():
+            card = re.search(
+                r"(?:card|gpu|dcu|device)\s*\[?(\d+)\]?", line, re.IGNORECASE
+            )
+            match = re.search(
+                r"\b(?:(?:Hygon\s+)?DCU\s+)?(?:K|Z)\d{3}[A-Z0-9_-]*\b",
+                line,
+                re.IGNORECASE,
+            )
+            if match and (name := model(match[0])):
+                detected[card[1] if card else f"line-{len(detected)}"] = name
+            elif (
+                card
+                and (
+                    match := re.search(
+                        r"(?:Card series|Card model|Product Name)\s*:\s*(.+)$",
+                        line,
+                        re.IGNORECASE,
+                    )
+                )
+                and (name := model(match[1]))
+            ):
+                detected[card[1]] = name
+        names.update(detected.values())
+    summary = ", ".join(f"{count}x {name}" for name, count in names.items())
+    label = summary.replace("Hygon ", "")[:120]
+    if memory and len(memory) == names.total():
+        used_gb, total_gb = (
+            sum(bytes_) / 1024**3 for bytes_ in zip(*memory, strict=True)
+        )
+        summary += f" · {used_gb:.1f}/{total_gb:.1f} GB"
+    return summary[:256], label
+
+
+def probe_node(
+    scope: Scope, fleet: Fleet, node: Node, allow_password: bool = True
+) -> Probe:
+    scope.require_ssh()
+    use_password = (
+        allow_password
+        and not scope.multi_user
+        and node.password_auth
+        and Vault(scope).has_node_password(node.alias)
+    )
+    try:
+        options = (
+            [
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "-o",
+                "ConnectTimeout=18",
+            ]
+            if use_password
+            else [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "PreferredAuthentications=publickey",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+            ]
+        )
+        if not use_password and node.identity_file:
+            options += ["-o", "IdentitiesOnly=yes"]
+        args = ssh_args(scope, node) + ["-T", *options, node.alias, _PROBE]
         result = subprocess.run(
             args,
-            env=ssh_environment(fleet),
+            env=node_ssh_environment(scope, fleet, node, use_password),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=12,
+            timeout=25 if use_password else 12,
             check=False,
         )
     except FileNotFoundError:
@@ -497,7 +644,14 @@ def probe_node(scope: Scope, fleet: Fleet, node: Node) -> Probe:
         )
     _, sep, output = result.stdout.partition("__KF_OK__\n")
     if result.returncode == 0 and sep:
-        summary, label = _gpu_summary(output)
+        marker = re.search(
+            r"^__KF_KIND__=(NVIDIA|HYGON|ROCM|NONE)\s*$", output, re.MULTILINE
+        )
+        summary, label = (
+            _accelerator_summary(marker[1], output[marker.end() :].lstrip())
+            if marker
+            else _gpu_summary(output)
+        )
         return Probe("online", summary, label, "SSH connection succeeded")
     notice = result.stderr.casefold()
     if (
@@ -707,7 +861,10 @@ def _connect_failure(exc: Exception) -> FleetError:
             "SSH connection or container gateway timed out (20s); check host, port, and container status",
             504,
         )
-    if isinstance(exc, paramiko.AuthenticationException):
+    if isinstance(exc, paramiko.AuthenticationException) or (
+        isinstance(exc, paramiko.SSHException)
+        and str(exc) == "No authentication methods available"
+    ):
         return FleetError(
             "SSH authentication rejected by remote host (check username/password or container state)",
             401,
@@ -716,6 +873,21 @@ def _connect_failure(exc: Exception) -> FleetError:
         f"SSH transport failed ({type(exc).__name__}); check host, port, and network",
         502,
     )
+
+
+def _node_host_keys(scope: Scope, node: Node) -> Mapping[str, paramiko.PKey]:
+    path = known_hosts_path(scope)
+    keys = paramiko.HostKeys(str(path)) if path.is_file() else paramiko.HostKeys()
+    alias = fingerprint_alias(scope, node.alias)
+    return (
+        keys.lookup(alias)
+        or keys.lookup(f"[{alias}]:{node.port}")
+        or paramiko.HostKeys()
+    )
+
+
+def trusted_node_key(scope: Scope, node: Node) -> bool:
+    return bool(_node_host_keys(scope, node))
 
 
 def _connect(
@@ -734,8 +906,7 @@ def _connect(
     lookup = alias if node.port == 22 else f"[{alias}]:{node.port}"
     try:
         # Copy only matching trust entries; keep the user's known_hosts file intact.
-        keys = paramiko.HostKeys(str(known)) if known.is_file() else paramiko.HostKeys()
-        established = keys.lookup(alias) or keys.lookup(lookup)
+        established = _node_host_keys(scope, node)
         if established:
             for kind, key in established.items():
                 client.get_host_keys().add(lookup, kind, key)
@@ -902,23 +1073,63 @@ def bootstrap_node(
         'touch "$HOME/.ssh/authorized_keys"\nchmod 600 "$HOME/.ssh/authorized_keys"\n'
         + _append_shell_line('"$HOME/.ssh/authorized_keys"', public_key)
     )
-    if sync_env_file:
-        content += _env_script(values)
-    try:
-        with _connect(scope, fleet, node, password, auth_key, False) as client:
-            _remote_script(client, content, values | {"SSH password": password})
-    finally:
-        del password
+    secrets = (
+        Vault(scope).redaction_secrets(fleet) | values | {"SSH password": password}
+    )
+    key_written, env_synced = False, False
+    notices = []
+    with _connect(scope, fleet, node, password, auth_key, False) as client:
+        try:
+            _remote_script(client, content, secrets)
+            key_written = True
+        except FleetError as exc:
+            if not password or exc.status != 502:
+                raise
+            notices.append(str(exc))
+        if sync_env_file:
+            try:
+                _remote_script(client, _env_script(values), secrets)
+                env_synced = True
+            except FleetError as exc:
+                notices.append(str(exc))
     return Bootstrap(
-        str(identity), True, tuple(sorted(values)) if sync_env_file else ()
+        str(identity),
+        key_written,
+        tuple(sorted(values)) if env_synced else (),
+        env_synced,
+        "; ".join(notices),
     )
 
 
 def sync_remote_env(
-    scope: Scope, fleet: Fleet, node: Node, values: dict[str, str]
+    scope: Scope,
+    fleet: Fleet,
+    node: Node,
+    values: dict[str, str],
+    *,
+    password: str | None = None,
+    secrets: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     scope.require_ssh()
     identity = _identity(scope, node.identity_file) if node.identity_file else None
-    with _connect(scope, fleet, node, "", identity, True) as client:
-        _remote_script(client, _env_script(values), values)
+    if identity is not None and not identity.is_file():
+        identity = None
+    if password is None:
+        password = (
+            Vault(scope).get_node_password(node.alias) if node.password_auth else ""
+        )
+    if secrets is None:
+        secrets = Vault(scope).redaction_secrets(fleet)
+    try:
+        client = _connect(
+            scope, fleet, node, password if identity is None else "", identity, True
+        )
+    except FleetError as exc:
+        if not password or identity is None or exc.status != 401:
+            raise
+        client = _connect(scope, fleet, node, password, None, True)
+    with client:
+        _remote_script(
+            client, _env_script(values), secrets | values | {"SSH password": password}
+        )
     return tuple(sorted(values))

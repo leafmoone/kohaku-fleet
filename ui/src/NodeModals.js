@@ -31,6 +31,8 @@ export const NodeEditorModal = defineComponent({
     const workdir = ref("")
     const gpuLabel = ref("")
     const note = ref("")
+    const sshPassword = ref("")
+    const clearSshPassword = ref(false)
     const active = ref(true)
     const isPrimary = ref(false)
     const parsing = ref(false)
@@ -43,6 +45,8 @@ export const NodeEditorModal = defineComponent({
         if (!isOpen) return
         errorText.value = ""
         rawSshCmd.value = ""
+        sshPassword.value = ""
+        clearSshPassword.value = false
         if (node && typeof node === "object") {
           alias.value = node.alias || ""
           host.value = node.host || ""
@@ -105,6 +109,8 @@ export const NodeEditorModal = defineComponent({
         return
       }
       saving.value = true
+      const enteredPassword = sshPassword.value
+      sshPassword.value = ""
       try {
         await props.store.upsertNode({
           alias: cleanAlias,
@@ -119,6 +125,11 @@ export const NodeEditorModal = defineComponent({
           active: Boolean(active.value),
           is_primary: Boolean(isPrimary.value),
           ...(rawSshCmd.value.trim() ? { raw_ssh_cmd: rawSshCmd.value.trim() } : {}),
+          ...(clearSshPassword.value
+            ? { clear_ssh_password: true }
+            : enteredPassword
+              ? { ssh_password: enteredPassword }
+              : {}),
         })
         notify(props.tr("toast.saved", {}), "success")
         emit("close")
@@ -318,6 +329,39 @@ export const NodeEditorModal = defineComponent({
                         note.value = ev.target.value
                       },
                     }),
+                  ]),
+                  h("div", { class: "kfl-field" }, [
+                    h("label", { class: "kfl-label" }, props.tr("modal.sshPassword", {})),
+                    h("input", {
+                      type: "password",
+                      autocomplete: "new-password",
+                      class: "kfl-input",
+                      value: sshPassword.value,
+                      disabled: clearSshPassword.value,
+                      placeholder: props.tr("modal.sshPasswordPlaceholder", {}),
+                      "data-testid": "kfl-node-ssh-password",
+                      onInput: (ev) => {
+                        sshPassword.value = ev.target.value
+                      },
+                    }),
+                    h("span", { class: "kfl-muted" }, props.tr("modal.sshPasswordHint", {})),
+                    isEdit && props.editingNode && props.editingNode.has_saved_password
+                      ? h("div", { class: "kfl-password-saved-row" }, [
+                          h("span", { class: "kfl-badge kfl-badge--vault" }, props.tr("modal.sshPasswordSavedHint", {})),
+                          h("label", { class: "kfl-checkbox-label" }, [
+                            h("input", {
+                              type: "checkbox",
+                              checked: clearSshPassword.value,
+                              "data-testid": "kfl-node-clear-password",
+                              onChange: (ev) => {
+                                clearSshPassword.value = Boolean(ev.target.checked)
+                                if (clearSshPassword.value) sshPassword.value = ""
+                              },
+                            }),
+                            h("span", null, props.tr("modal.clearSavedPassword", {})),
+                          ]),
+                        ])
+                      : null,
                   ]),
                   h("div", { class: "kfl-check-stack" }, [
                     h("label", { class: "kfl-checkbox-label" }, [
@@ -552,9 +596,28 @@ export const BootstrapNodeModal = defineComponent({
           ...(pubkeyPath.value ? { pubkey_path: pubkeyPath.value } : {}),
           sync_env_file: Boolean(syncEnvFile.value),
         })
-        resultInfo.value = res
         if (res && res.ok) {
-          notify(props.tr("toast.bootstrapped", { alias: props.node.alias }), "success")
+          if (res.auth_mode === "password_vault") {
+            const msg = props.tr("modal.bootstrapGatewayVaultOk", {})
+            resultInfo.value = {
+              ok: true,
+              detail: res.gpu_summary ? `${msg} (${res.gpu_summary})` : msg,
+            }
+            notify(msg, "success")
+          } else {
+            const msg = props.tr("toast.bootstrapped", { alias: props.node.alias })
+            resultInfo.value = {
+              ok: true,
+              detail: res.detail || msg,
+            }
+            notify(msg, "success")
+          }
+        } else {
+          const detail =
+            (res && res.detail) ||
+            props.tr("modal.bootstrapUnverified", { detail: "unverified" })
+          resultInfo.value = { ok: false, detail }
+          notify(detail, "warning")
         }
       } catch (err) {
         resultInfo.value = { ok: false, detail: extractApiError(err, "Bootstrap failed") }

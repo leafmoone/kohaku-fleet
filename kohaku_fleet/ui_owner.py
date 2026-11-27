@@ -27,7 +27,7 @@ from .models import (
     unique_names,
 )
 from .plugin import clear_prompt_cache, prompt_content
-from .runtime_env import refresh_environment
+from .runtime_env import refresh_environment, refresh_vault_environment
 from .vault import (
     LOCK,
     Vault,
@@ -60,40 +60,48 @@ def _scope(context: UICallContext | None) -> Scope:
     return scope_for(context.user_id, context.is_admin, context.multi_user)
 
 
-def _masked_nodes(nodes: tuple[Node, ...], values: dict[str, str]) -> list[dict]:
+def _masked_nodes(
+    nodes: tuple[Node, ...], values: dict[str, str], vault: Vault
+) -> list[dict]:
     return [
         {
             key: redact(value, values) if isinstance(value, str) else value
             for key, value in asdict(node).items()
         }
+        | {
+            "password_auth": bool(node.password_auth and has_pw),
+            "has_saved_password": has_pw,
+        }
         for node in nodes
+        for has_pw in (vault.has_node_password(node.alias),)
     ]
 
 
 def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
     values = vault.values(fleet)
+    secrets = vault.redaction_secrets(fleet)
     creds = credential_state(fleet, values)
     for credential in creds:
-        credential["label"] = redact(credential["label"], values)
+        credential["label"] = redact(credential["label"], secrets)
     return {
         "storage_backend": vault.backend,
         "pin_prompt_per_session": fleet.pin_prompt_per_session,
         "ssh_pubkeys": ssh.list_ssh_pubkeys(scope) if scope.may_use_ssh else [],
         "credentials": creds,
-        "nodes": _masked_nodes(fleet.nodes, values),
+        "nodes": _masked_nodes(fleet.nodes, secrets, vault),
         "overview": {
             "active_node_count": sum(node.active for node in fleet.nodes),
             "total_node_count": len(fleet.nodes),
             "primary_alias": redact(
                 next((node.alias for node in fleet.nodes if node.is_primary), ""),
-                values,
+                secrets,
             ),
             "active_cred_count": sum(
                 bool(values.get(cred.env_name))
                 and (cred.enabled_local or cred.forward_to_ssh)
                 for cred in fleet.credentials
             ),
-            "prompt_preview": prompt_content(fleet, values, not scope.multi_user),
+            "prompt_preview": prompt_content(fleet, secrets, not scope.multi_user),
         },
     }
 
@@ -175,15 +183,32 @@ def _credential_action(
             credentials=tuple(entry for entry in fleet.credentials if entry != old),
         )
     save_fleet(scope, updated)
-    refresh_environment(scope, updated, vault.values(updated))
+    refresh_vault_environment(scope, updated, vault)
     return updated
 
 
-def _node_action(scope: Scope, fleet: Fleet, action: str, payload: dict) -> Fleet:
+def _node_action(
+    scope: Scope, fleet: Fleet, vault: Vault, action: str, payload: dict
+) -> Fleet:
     scope.require_ssh()
     alias = alias_name(payload.get("alias"))
+    password = (
+        secret_value(payload.get("ssh_password", ""), "SSH password")
+        if action == "upsert_node"
+        else ""
+    )
+    clear = (
+        flag(payload.get("clear_ssh_password", False), "clear_ssh_password")
+        if action == "upsert_node"
+        else False
+    )
+    if password and ("\r" in password or "\n" in password):
+        raise FleetError(
+            "SSH passwords stored for non-interactive use must be single-line"
+        )
     if action == "delete_node":
         old = fleet.node(alias)
+        clear = True
         updated = replace(
             fleet, nodes=tuple(node for node in fleet.nodes if node != old)
         )
@@ -213,11 +238,21 @@ def _node_action(scope: Scope, fleet: Fleet, action: str, payload: dict) -> Flee
             node.port,
             node.user,
         ):
+            clear = True
             node = replace(
                 node, last_status="", last_gpu_summary="", last_checked_at=""
             )
+        if password or clear:
+            node = replace(node, password_auth=bool(password))
         updated = _set_node(fleet, node)
+    if clear:
+        vault.set_node_password(alias, "")
     _scope_transition(scope, fleet, updated)
+    if password:
+        vault.set_node_password(alias, password)
+    if password or clear:
+        clear_prompt_cache(scope.key)
+    refresh_vault_environment(scope, updated, vault)
     return updated
 
 
@@ -230,7 +265,7 @@ def apply_action(scope: Scope, action: str, payload: dict) -> dict:
         if action in ("upsert_credential", "toggle_credential", "delete_credential"):
             fleet = _credential_action(scope, fleet, vault, action, payload)
         elif action in ("upsert_node", "quick_swap_node", "toggle_node", "delete_node"):
-            fleet = _node_action(scope, fleet, action, payload)
+            fleet = _node_action(scope, fleet, vault, action, payload)
         elif action == "save_preferences":
             fleet = replace(
                 fleet,
@@ -266,7 +301,9 @@ def import_action(
                 fleet = updated
                 imported = len(items)
         return {
-            "candidates": _masked_nodes(candidates, vault.values(fleet)),
+            "candidates": _masked_nodes(
+                candidates, vault.redaction_secrets(fleet), vault
+            ),
             "imported": imported,
             "state": state_for(scope, fleet, vault),
         }
@@ -297,7 +334,7 @@ def probe_action(scope: Scope, alias: str) -> dict:
         fleet = load_fleet(scope)
         current = fleet.node(alias)
         vault = Vault(scope)
-        values = vault.values(fleet)
+        values = vault.redaction_secrets(fleet)
         if (
             current.host == node.host
             and current.port == node.port
@@ -309,7 +346,7 @@ def probe_action(scope: Scope, alias: str) -> dict:
             "ok": probe.status == "online",
             "status": probe.status,
             "gpu_summary": redact(probe.gpu_summary, values),
-            "detail": probe.detail,
+            "detail": redact(probe.detail, values),
             "state": state_for(scope, fleet, vault),
         }
 
@@ -323,12 +360,10 @@ def bootstrap_action(
         node = fleet.node(alias)
         vault = Vault(scope)
         values = vault.values(fleet)
-    try:
-        result = ssh.bootstrap_node(
-            scope, fleet, node, password, path, sync, environment(fleet, values, True)
-        )
-    finally:
-        del password
+        initial_secrets = vault.redaction_secrets(fleet)
+    result = ssh.bootstrap_node(
+        scope, fleet, node, password, path, sync, environment(fleet, values, True)
+    )
     with LOCK:
         fleet = load_fleet(scope)
         current = fleet.node(alias)
@@ -340,17 +375,53 @@ def bootstrap_action(
             raise FleetError(
                 "Node changed during setup; review its connection before retrying", 409
             )
-        updated = _set_node(fleet, replace(current, identity_file=result.identity))
-        _scope_transition(scope, fleet, updated)
-    probe = probe_action(scope, alias)
-    return {
-        "ok": result.key_authorized,
-        "key_authorized": result.key_authorized,
-        "env_synced": sync,
-        "gpu_summary": probe["gpu_summary"],
-        "detail": probe["detail"],
-        "state": probe["state"],
-    }
+        if result.key_authorized:
+            current = replace(current, identity_file=result.identity)
+            updated = _set_node(fleet, current)
+            _scope_transition(scope, fleet, updated)
+            fleet = updated
+        probe = ssh.probe_node(scope, fleet, current, allow_password=False)
+        auth_mode = "unverified"
+        password_saved = False
+        if probe.status == "online":
+            auth_mode = "key"
+            if current.password_auth or vault.has_node_password(alias):
+                clear_prompt_cache(scope.key)
+                vault.set_node_password(alias, "")
+                current = replace(current, password_auth=False)
+                updated = _set_node(fleet, current)
+                _scope_transition(scope, fleet, updated)
+                fleet = updated
+        elif probe.status == "auth_needed" and password and not scope.multi_user:
+            vault.set_node_password(alias, password)
+            current = replace(current, password_auth=True)
+            updated = _set_node(fleet, current)
+            _scope_transition(scope, fleet, updated)
+            fleet = updated
+            clear_prompt_cache(scope.key)
+            refresh_vault_environment(scope, fleet, vault)
+            probe = ssh.probe_node(scope, fleet, current, allow_password=True)
+            auth_mode = "password_vault"
+            password_saved = True
+        refresh_vault_environment(scope, fleet, vault)
+        secrets = (
+            vault.redaction_secrets(fleet)
+            | {f"initial:{name}": value for name, value in initial_secrets.items()}
+            | {"SSH password": password}
+        )
+        fleet = _probe_update(fleet, current, probe, secrets)
+        save_fleet(scope, fleet)
+        detail = "; ".join(part for part in (probe.detail, result.detail) if part)
+        return {
+            "ok": probe.status == "online",
+            "key_authorized": auth_mode == "key" and result.key_authorized,
+            "env_synced": result.env_synced,
+            "password_saved": password_saved,
+            "auth_mode": auth_mode,
+            "gpu_summary": redact(probe.gpu_summary, secrets),
+            "detail": redact(detail, secrets),
+            "state": state_for(scope, fleet, vault),
+        }
 
 
 def sync_action(scope: Scope, alias: str) -> dict:
@@ -358,8 +429,13 @@ def sync_action(scope: Scope, alias: str) -> dict:
     with LOCK:
         fleet = load_fleet(scope)
         node = fleet.node(alias)
-        values = environment(fleet, Vault(scope).values(fleet), True)
-    variables = ssh.sync_remote_env(scope, fleet, node, values)
+        vault = Vault(scope)
+        values = environment(fleet, vault.values(fleet), True)
+        secrets = vault.redaction_secrets(fleet)
+        password = vault.get_node_password(node.alias) if node.password_auth else ""
+    variables = ssh.sync_remote_env(
+        scope, fleet, node, values, password=password, secrets=secrets
+    )
     return {
         "ok": True,
         "synced_vars": list(variables),
@@ -373,11 +449,10 @@ class PackageUI(UIOwnerMixin):
             scope = _scope(None)
             with LOCK:
                 fleet = load_fleet(scope) if not scope.multi_user else Fleet()
-                refresh_environment(
-                    scope,
-                    fleet,
-                    Vault(scope).values(fleet) if not scope.multi_user else {},
-                )
+                if scope.multi_user:
+                    refresh_environment(scope, fleet, {})
+                else:
+                    refresh_vault_environment(scope, fleet, Vault(scope))
         except (OSError, FleetError) as exc:
             LOG.warning("Fleet runtime startup failed (%s)", type(exc).__name__)
 

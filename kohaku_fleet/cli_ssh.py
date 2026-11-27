@@ -10,7 +10,7 @@ from threading import Thread
 from typing import BinaryIO
 
 from .models import Fleet, FleetError, Node, Scope, scope_for
-from .runtime_env import ssh_environment
+from .runtime_env import node_ssh_environment
 from .ssh_manager import export_script, ssh_args
 from .vault import Vault, environment, load_fleet
 
@@ -60,12 +60,13 @@ def execute(
         node.alias,
         remote_command(node, command, no_cd, bool(values)),
     ]
+    env = node_ssh_environment(scope, fleet, node, node.password_auth)
     if not values:
-        return subprocess.run(argv, env=ssh_environment(fleet), check=False).returncode
+        return subprocess.run(argv, env=env, check=False).returncode
     header = base64.b64encode(export_script(values).encode()) + b"\n"
     if len(header) > 65536:
         raise FleetError("Too many credentials to forward in one SSH session")
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, env=ssh_environment(fleet))
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, env=env)
     try:
         pipe = process.stdin
         if pipe is None:

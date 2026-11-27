@@ -241,7 +241,11 @@ function createQuickPopoverState(store) {
         sync_env_file: false,
       })
       if (res && res.ok) {
-        notify(tr("toast.bootstrapped", { alias }), "success")
+        if (res.auth_mode === "password_vault") {
+          notify(tr("modal.bootstrapGatewayVaultOk", {}), "success")
+        } else {
+          notify(tr("toast.bootstrapped", { alias }), "success")
+        }
       } else {
         notify((res && res.detail) || "Bootstrap failed", "warning")
       }

@@ -30,6 +30,7 @@ export const BUNDLES = Object.freeze({
     "studio.btnAddNode": "Add Host",
     "studio.btnImportSsh": "Import ~/.ssh/config",
     "studio.btnAddCred": "Add Credential",
+    "studio.vaultPasswordBadge": "Vault Password",
 
     "tab.nodes": "SSH Fleet",
     "tab.credentials": "Credential Vault",
@@ -73,6 +74,11 @@ export const BUNDLES = Object.freeze({
     "modal.gpuLabel": "GPU Label",
     "modal.gpuLabelPlaceholder": "RTX 4090 24G",
     "modal.note": "Note",
+    "modal.sshPassword": "SSH Password (optional, encrypted in OS Vault)",
+    "modal.sshPasswordPlaceholder": "Leave blank for key-only hosts or to keep saved password",
+    "modal.sshPasswordHint": "Leave blank for standard SSH-key hosts. Fill in for ContainerSSH or password-only gateways to enable GPU probe and passwordless agent access.",
+    "modal.sshPasswordSavedHint": "Encrypted password saved in vault",
+    "modal.clearSavedPassword": "Clear saved password",
     "modal.activeNow": "Enable for active sessions",
     "modal.setPrimary": "Set as default primary host",
 
@@ -88,6 +94,8 @@ export const BUNDLES = Object.freeze({
     "modal.bootstrapSyncEnv": "Also write remote 0600 env file for forwarded credentials",
     "modal.bootstrapBtn": "Run Bootstrap",
     "modal.bootstrapRunning": "Configuring...",
+    "modal.bootstrapGatewayVaultOk": "Detected gateway password authentication: password encrypted into OS vault and GPU probe succeeded. Agent can now connect non-interactively.",
+    "modal.bootstrapUnverified": "Bootstrap finished, but connection could not be verified: {detail}",
 
     "modal.importTitle": "Import Hosts from ~/.ssh/config",
     "modal.importDesc": "Select existing SSH config hosts to manage inside Kohaku Fleet.",
@@ -161,6 +169,7 @@ export const BUNDLES = Object.freeze({
     "studio.btnAddNode": "新增主机",
     "studio.btnImportSsh": "从 ~/.ssh/config 导入",
     "studio.btnAddCred": "新增凭证",
+    "studio.vaultPasswordBadge": "网关密码托管",
 
     "tab.nodes": "SSH 算力机池",
     "tab.credentials": "生态凭证箱",
@@ -204,6 +213,11 @@ export const BUNDLES = Object.freeze({
     "modal.gpuLabel": "显卡标签",
     "modal.gpuLabelPlaceholder": "RTX 4090 24G",
     "modal.note": "备注",
+    "modal.sshPassword": "SSH 密码（可选，加密存入系统凭据库）",
+    "modal.sshPasswordPlaceholder": "普通免密主机留空即可；编辑时留空保留原密码",
+    "modal.sshPasswordHint": "普通免密机器留空即可；超算 ContainerSSH 或纯密码网关填写后支持探卡与 Agent 免交互直连。",
+    "modal.sshPasswordSavedHint": "系统凭据库中已存有加密密码",
+    "modal.clearSavedPassword": "清除已存密码",
     "modal.activeNow": "对当前会话启用",
     "modal.setPrimary": "设为默认首选主机",
 
@@ -219,6 +233,8 @@ export const BUNDLES = Object.freeze({
     "modal.bootstrapSyncEnv": "顺手写入远端 0600 环境文件（同步已授权转发的凭证）",
     "modal.bootstrapBtn": "开始免密配机",
     "modal.bootstrapRunning": "正在配机...",
+    "modal.bootstrapGatewayVaultOk": "检测到远端网关使用平台密码鉴权，已将密码加密存入系统凭据库并连通探卡，Agent 现可免交互使用！",
+    "modal.bootstrapUnverified": "初始化已执行，但尚未验证连通：{detail}",
 
     "modal.importTitle": "从 ~/.ssh/config 导入主机",
     "modal.importDesc": "勾选需要纳入 Kohaku Fleet 统一管理的现有 SSH Host。",
@@ -292,6 +308,7 @@ export const BUNDLES = Object.freeze({
     "studio.btnAddNode": "新增主機",
     "studio.btnImportSsh": "從 ~/.ssh/config 匯入",
     "studio.btnAddCred": "新增憑證",
+    "studio.vaultPasswordBadge": "閘道密碼託管",
 
     "tab.nodes": "SSH 算力機池",
     "tab.credentials": "生態憑證箱",
@@ -335,6 +352,11 @@ export const BUNDLES = Object.freeze({
     "modal.gpuLabel": "顯示卡標籤",
     "modal.gpuLabelPlaceholder": "RTX 4090 24G",
     "modal.note": "備註",
+    "modal.sshPassword": "SSH 密碼（選填，加密存入系統憑證庫）",
+    "modal.sshPasswordPlaceholder": "一般免密主機留空即可；編輯時留空保留原密碼",
+    "modal.sshPasswordHint": "一般免密機器留空即可；超算 ContainerSSH 或純密碼閘道填寫後支援探卡與 Agent 免互動直連。",
+    "modal.sshPasswordSavedHint": "系統憑證庫中已存有加密密碼",
+    "modal.clearSavedPassword": "清除已存密碼",
     "modal.activeNow": "對目前工作階段啟用",
     "modal.setPrimary": "設為預設首選主機",
 
@@ -350,6 +372,8 @@ export const BUNDLES = Object.freeze({
     "modal.bootstrapSyncEnv": "順手寫入遠端 0600 環境檔（同步已授權轉發的憑證）",
     "modal.bootstrapBtn": "開始免密配機",
     "modal.bootstrapRunning": "正在配機...",
+    "modal.bootstrapGatewayVaultOk": "偵測到遠端閘道使用平台密碼驗證，已將密碼加密存入系統憑證庫並連通探卡，Agent 現可免互動使用！",
+    "modal.bootstrapUnverified": "初始化已執行，但尚未驗證連通：{detail}",
 
     "modal.importTitle": "從 ~/.ssh/config 匯入主機",
     "modal.importDesc": "勾選需要納入 Kohaku Fleet 統一管理的現有 SSH Host。",

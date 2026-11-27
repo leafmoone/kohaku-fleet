@@ -339,6 +339,21 @@
   color: var(--kfl-accent);
 }
 
+.kfl-badge--vault {
+  border-color: color-mix(in srgb, #0ea5e9 44%, transparent);
+  background: color-mix(in srgb, #0ea5e9 14%, transparent);
+  color: #0284c7;
+}
+
+.kfl-password-saved-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
 .kfl-badge--muted {
   color: var(--kfl-muted);
 }

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 from threading import RLock
 
 from kohakuterrarium.modules.plugin.base import BasePlugin, PluginContext
 from kohakuterrarium.modules.tool.base import BaseTool
 
 from .models import Fleet, FleetError, alias_name, scope_for
-from .runtime_env import refresh_environment
+from .runtime_env import refresh_environment, refresh_vault_environment
 from .vault import Vault, load_fleet, redact
 
 LOG = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ def clear_prompt_cache(scope_key: str) -> None:
                 del _CACHE[entry]
 
 
-def prompt_content(fleet: Fleet, values: dict[str, str], host_access: bool) -> str:
+def prompt_content(fleet: Fleet, values: Mapping[str, str], host_access: bool) -> str:
     if not host_access:
         return ""
     active = [node for node in fleet.nodes if node.active]
@@ -86,7 +87,7 @@ class FleetPlugin(BasePlugin):
                 refresh_environment(scope, Fleet(), {})
                 return
             fleet = load_fleet(scope)
-            refresh_environment(scope, fleet, Vault(scope).values(fleet))
+            refresh_vault_environment(scope, fleet, Vault(scope))
         except FleetError as exc:
             LOG.warning("Fleet runtime initialization failed (status %s)", exc.status)
 
@@ -101,12 +102,17 @@ class FleetPlugin(BasePlugin):
                 with _LOCK:
                     if key in _CACHE:
                         return _CACHE[key] or None
-                    prompt = prompt_content(fleet, Vault(scope).values(fleet), True)
+                    prompt = prompt_content(
+                        fleet, Vault(scope).redaction_secrets(fleet), True
+                    )
                     while len(_CACHE) >= 512:
                         _CACHE.popitem(last=False)
                     _CACHE[key] = prompt
                     return prompt or None
-            return prompt_content(fleet, Vault(scope).values(fleet), True) or None
+            return (
+                prompt_content(fleet, Vault(scope).redaction_secrets(fleet), True)
+                or None
+            )
         except FleetError as exc:
             LOG.warning("Could not render Fleet prompt (status %s)", exc.status)
             return None

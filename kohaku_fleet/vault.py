@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -18,16 +19,19 @@ from .models import (
     Fleet,
     FleetError,
     Scope,
+    alias_name,
     credential_record,
     env_name,
     flag,
     node_record,
+    secret_value,
     unique_names,
 )
 
 LOG = logging.getLogger(__name__)
 LOCK = RLock()
 _MASK = "••••••••"
+_NODE_PREFIX = "__node_ssh_password__:"
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -186,14 +190,47 @@ class Vault:
             if (value := self.get(entry.env_name))
         }
 
+    def node_passwords(self, fleet: Fleet) -> dict[str, str]:
+        return {
+            node.alias: password
+            for node in fleet.nodes
+            if (password := self.get_node_password(node.alias))
+        }
+
+    def redaction_secrets(self, fleet: Fleet) -> dict[str, str]:
+        return self.values(fleet) | {
+            _NODE_PREFIX + alias: value
+            for alias, value in self.node_passwords(fleet).items()
+        }
+
+    def get_node_password(self, alias: str) -> str:
+        return self._get(_NODE_PREFIX + alias_name(alias))
+
+    def has_node_password(self, alias: str) -> bool:
+        return bool(self.get_node_password(alias))
+
+    def set_node_password(self, alias: str, value: str) -> None:
+        value = secret_value(value, "SSH password")
+        if "\r" in value or "\n" in value:
+            raise FleetError(
+                "SSH passwords stored for non-interactive use must be single-line"
+            )
+        self._set(_NODE_PREFIX + alias_name(alias), value)
+
     def get(self, name: str) -> str:
-        name = env_name(name)
+        return self._get(env_name(name))
+
+    def _get(self, name: str) -> str:
         try:
-            if self._backend is not None:
+            fallback = read_object(self.path) if name.startswith(_NODE_PREFIX) else None
+            # A fallback override (including a cleared value) must supersede an older keychain entry.
+            if self._backend is not None and (fallback is None or name not in fallback):
                 value = self._backend.get_password(self.service, name)
                 if value is not None:
                     return value
-            value = read_object(self.path).get(name, "")
+            value = (fallback if fallback is not None else read_object(self.path)).get(
+                name, ""
+            )
             if not isinstance(value, str) or "\x00" in value:
                 raise FleetError("Stored Fleet credential is invalid", 500)
             return value
@@ -201,7 +238,9 @@ class Vault:
             raise FleetError("Could not read the Fleet keychain", 500) from None
 
     def set(self, name: str, value: str) -> None:
-        name = env_name(name)
+        self._set(env_name(name), value)
+
+    def _set(self, name: str, value: str) -> None:
         with LOCK:
             fallback = read_object(self.path)
             try:
@@ -214,10 +253,12 @@ class Vault:
                         del fallback[name]
                         _write_json(self.path, fallback)
                 else:
-                    if value:
+                    if value or name.startswith(_NODE_PREFIX):
                         fallback[name] = value
+                    elif name in fallback:
+                        del fallback[name]
                     else:
-                        fallback.pop(name, None)
+                        return
                     _write_json(self.path, fallback)
             except (KeyringError, OSError, RuntimeError):
                 raise FleetError("Could not update the Fleet keychain", 500) from None
@@ -245,7 +286,7 @@ def credential_state(fleet: Fleet, values: dict[str, str]) -> list[dict]:
     ]
 
 
-def redact(text: str, values: dict[str, str]) -> str:
+def redact(text: str, values: Mapping[str, str]) -> str:
     for secret in sorted(set(values.values()), key=len, reverse=True):
         if secret:
             text = text.replace(secret, _MASK)

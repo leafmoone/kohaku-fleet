@@ -48,6 +48,26 @@ function iconPlus() {
   )
 }
 
+function iconKey() {
+  return h(
+    "svg",
+    {
+      viewBox: "0 0 24 24",
+      width: "12",
+      height: "12",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "2",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    },
+    [
+      h("path", { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }),
+    ],
+  )
+}
+
 export function createStudioView(store) {
   return defineComponent({
     name: "KohakuFleetStudioView",
@@ -308,6 +328,16 @@ export function createStudioView(store) {
                           h("strong", { class: "kfl-node-alias" }, node.alias),
                           node.is_primary
                             ? h("span", { class: "kfl-badge kfl-badge--primary" }, tr("nodes.badgePrimary", {}))
+                            : null,
+                          node.has_saved_password || node.password_auth
+                            ? h(
+                                "span",
+                                {
+                                  class: "kfl-badge kfl-badge--vault",
+                                  "data-testid": `kfl-node-vault-badge-${node.alias}`,
+                                },
+                                [iconKey(), h("span", null, tr("studio.vaultPasswordBadge", {}))],
+                              )
                             : null,
                         ]),
                         h("span", { class: ["kfl-badge", `kfl-badge--${tone}`] }, statusLabel(node.last_status)),

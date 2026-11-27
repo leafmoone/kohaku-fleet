@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kohaku-fleet"
-version = "0.1.1"
+version = "0.1.2"
 description = "SSH compute fleet and credential vault for KohakuTerrarium"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "leafmoone" }]
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6", "keyring>=24", "paramiko>=3.4"]
+dependencies = ["PyYAML>=6", "keyring>=24", "paramiko>=3.4", "psutil>=5.9", "distlib>=0.3.8; sys_platform == 'win32'"]
 
 [project.urls]
 Repository = "https://github.com/leafmoone/kohaku-fleet"

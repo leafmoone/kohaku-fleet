@@ -25,6 +25,9 @@ _DANGEROUS = frozenset(
         "COMSPEC",
         "SHELL",
         "SSH_AUTH_SOCK",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "DISPLAY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -140,6 +143,7 @@ class Node:
     last_status: str = ""
     last_gpu_summary: str = ""
     last_checked_at: str = ""
+    password_auth: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +322,7 @@ def node_record(values: dict) -> Node:
         str(status),
         text_value(values.get("last_gpu_summary", ""), "GPU summary", 256),
         text_value(values.get("last_checked_at", ""), "check timestamp", 40),
+        flag(values.get("password_auth", False), "password_auth"),
     )
 
 
