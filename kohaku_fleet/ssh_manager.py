@@ -10,12 +10,14 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Timer
+from tempfile import TemporaryDirectory
+from threading import Event, Timer
 
 import paramiko
 
@@ -33,10 +35,14 @@ from .models import (
     username,
 )
 from .runtime_env import ssh_environment
-from .vault import atomic_write
+from .vault import atomic_write, ensure_private_dir, redact, restrict_windows_acl
 
 LOG = logging.getLogger(__name__)
 _INCLUDE = "Include ~/.ssh/config.d/kohaku-fleet.conf"
+_CONNECT_TIMEOUT = 20
+_AUTH_TIMEOUT = 25
+_CHANNEL_TIMEOUT = 25
+_STDERR_LIMIT = 128 * 1024
 _PROBE = (
     "echo __KF_OK__ && (nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu "
     "--format=csv,noheader,nounits 2>/dev/null || true)"
@@ -194,6 +200,51 @@ def _ensure_include(scope: Scope) -> None:
     atomic_write(path, prefix + rule + newline + remaining, 0o600)
 
 
+def _windows_acl_command(exe: Path, args: list[str]) -> bytes:
+    try:
+        return subprocess.run(
+            [str(exe), *args], capture_output=True, check=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise FleetError(
+            "Could not inspect or repair the OpenSSH config ACL on Windows", 500
+        ) from None
+
+
+def _has_owner_rights(icacls: Path, path: Path) -> bool:
+    # Use SDDL so detection does not depend on icacls' display language.
+    with TemporaryDirectory(prefix="fleet-acl-") as work:
+        descriptor = Path(work) / "acl.txt"
+        _windows_acl_command(icacls, [str(path), "/save", str(descriptor)])
+        lines = descriptor.read_text(encoding="utf-16-le").splitlines()
+    return any(
+        re.search(r";;;(?:OW|S-1-3-4)\)", line)
+        for line in lines
+        if line.startswith("D:")
+    )
+
+
+def _repair_windows_acl(path: Path) -> None:
+    windows = os.environ.get("SystemRoot")
+    if not windows:
+        raise FleetError(
+            "Windows system directory is unavailable for OpenSSH config ACL repair", 500
+        )
+    system = Path(windows) / "System32"
+    icacls = system / "icacls.exe"
+    if not _has_owner_rights(icacls, path):
+        return
+    if path.resolve() != path.absolute():
+        raise FleetError("Refusing to repair a redirected OpenSSH config path", 500)
+    # Do not reset to inheritance: the parent may still grant broad or polluted access.
+    restrict_windows_acl(path, path.is_dir())
+    if _has_owner_rights(icacls, path):
+        raise FleetError(
+            "OpenSSH config still inherits OWNER RIGHTS; verify the parent folder ACL",
+            500,
+        )
+
+
 def sync_config(scope: Scope, fleet: Fleet) -> None:
     scope.require_ssh()
     path = managed_path(scope)
@@ -203,7 +254,12 @@ def sync_config(scope: Scope, fleet: Fleet) -> None:
     if _read_bytes(path) != data:
         atomic_write(path, data, 0o600)
     if not scope.multi_user:
+        if os.name == "nt":
+            _repair_windows_acl(path.parent)
+            _repair_windows_acl(path)
         _ensure_include(scope)
+        if os.name == "nt":
+            _repair_windows_acl(scope.ssh_dir / "config")
 
 
 def _matches_host(entry: bytes, names: set[bytes]) -> bool:
@@ -472,7 +528,7 @@ def _public_key(scope: Scope, chosen: str) -> tuple[Path, str]:
                         "Fleet key pair is incomplete; choose an existing public key",
                         409,
                     )
-                scope.ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                ensure_private_dir(scope.ssh_dir)
                 try:
                     subprocess.run(
                         [
@@ -555,6 +611,113 @@ class _RememberNewKey(paramiko.AutoAddPolicy):
         super().missing_host_key(client, hostname, key)
 
 
+def _timed_out(exc: BaseException) -> bool:
+    cause: BaseException | None = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, TimeoutError):
+            return True
+        if isinstance(cause, paramiko.SSHException) and str(cause).lower().rstrip(
+            "."
+        ) in {
+            "authentication timeout",
+            "timeout opening channel",
+        }:
+            return True
+        cause = cause.__cause__ or (
+            None if cause.__suppress_context__ else cause.__context__
+        )
+    return False
+
+
+def _auth_budget(transport: paramiko.Transport, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    transport.auth_timeout = remaining
+
+
+def _password_answers(password: str, prompts: list[tuple[str, bool]]) -> list[str]:
+    for prompt, echo in prompts:
+        label = prompt.casefold()
+        if echo or re.search(
+            r"\b(?:otp|mfa|2fa|totp|token|(?:security|verification) code|one[- ]time|passcode)\b|验证码|驗證碼",
+            label,
+        ):
+            raise paramiko.AuthenticationException(
+                "SSH requested a non-password authentication factor"
+            )
+    return [password for _ in prompts]
+
+
+class _PasswordAuth(paramiko.AuthStrategy):
+    def __init__(self, user: str, password: str) -> None:
+        super().__init__(ssh_config=None)
+        self._user = user
+        self._password = password
+
+    def authenticate(self, transport: paramiko.Transport) -> None:
+        password = self._password
+        self._password = ""
+        deadline = time.monotonic() + _AUTH_TIMEOUT
+        try:
+            _auth_budget(transport, deadline)
+            methods = transport.auth_password(self._user, password, fallback=False)
+        except paramiko.BadAuthenticationType as exc:
+            methods = exc.allowed_types
+            if "keyboard-interactive" not in methods:
+                raise
+        except paramiko.AuthenticationException as exc:
+            if _timed_out(exc) or not transport.is_active():
+                raise
+            # A normal password rejection does not retain the allowed methods in Paramiko.
+            try:
+                _auth_budget(transport, deadline)
+                methods = transport.auth_none(self._user)
+            except paramiko.BadAuthenticationType as advertised:
+                methods = advertised.allowed_types
+            except paramiko.AuthenticationException as discovery:
+                if _timed_out(discovery):
+                    raise
+                raise exc from None
+            if "keyboard-interactive" not in methods:
+                raise
+        if transport.is_authenticated():
+            return
+        if "keyboard-interactive" in methods:
+            _auth_budget(transport, deadline)
+            transport.auth_interactive(
+                self._user,
+                lambda _title, _instructions, prompts: _password_answers(
+                    password, prompts
+                ),
+            )
+        if not transport.is_authenticated():
+            raise paramiko.AuthenticationException("Incomplete password authentication")
+
+
+def _connect_failure(exc: Exception) -> FleetError:
+    if isinstance(exc, paramiko.BadHostKeyException):
+        return FleetError(
+            "SSH host key mismatch in known_hosts; verify the server fingerprint", 409
+        )
+    if _timed_out(exc):
+        return FleetError(
+            "SSH connection or container gateway timed out (20s); check host, port, and container status",
+            504,
+        )
+    if isinstance(exc, paramiko.AuthenticationException):
+        return FleetError(
+            "SSH authentication rejected by remote host (check username/password or container state)",
+            401,
+        )
+    return FleetError(
+        f"SSH transport failed ({type(exc).__name__}); check host, port, and network",
+        502,
+    )
+
+
 def _connect(
     scope: Scope,
     fleet: Fleet,
@@ -565,13 +728,14 @@ def _connect(
 ):
     client = paramiko.SSHClient()
     proxy = None
+    handshake_started = None
     known = known_hosts_path(scope)
     alias = fingerprint_alias(scope, node.alias)
     lookup = alias if node.port == 22 else f"[{alias}]:{node.port}"
     try:
         # Copy only matching trust entries; keep the user's known_hosts file intact.
         keys = paramiko.HostKeys(str(known)) if known.is_file() else paramiko.HostKeys()
-        established = keys.lookup(alias)
+        established = keys.lookup(alias) or keys.lookup(lookup)
         if established:
             for kind, key in established.items():
                 client.get_host_keys().add(lookup, kind, key)
@@ -589,7 +753,7 @@ def _connect(
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "ConnectTimeout=6",
+                f"ConnectTimeout={_CONNECT_TIMEOUT}",
             ]
             if port:
                 args.extend(("-p", str(port)))
@@ -599,50 +763,94 @@ def _connect(
             # Paramiko's shell-free ProxyCommand uses shlex to recover this argument list.
             proxy = paramiko.ProxyCommand(shlex.join(args))
         else:
-            import socket
-
-            proxy = socket.create_connection((node.host, node.port), timeout=8)
-        key_filename = (
-            str(identity) if identity is not None and identity.is_file() else None
-        )
-        client.connect(
-            alias,
-            port=node.port,
-            username=node.user,
-            password=password or None,
-            key_filename=key_filename,
-            allow_agent=not password,
-            look_for_keys=not password and key_filename is None,
-            sock=proxy,
-            timeout=8,
-            banner_timeout=8,
-            auth_timeout=8,
-        )
+            proxy = socket.create_connection(
+                (node.host, node.port), timeout=_CONNECT_TIMEOUT
+            )
+        connection = {
+            "port": node.port,
+            "username": node.user,
+            "sock": proxy,
+            "timeout": _CONNECT_TIMEOUT,
+            "banner_timeout": _CONNECT_TIMEOUT,
+            "auth_timeout": _AUTH_TIMEOUT,
+            "channel_timeout": _CHANNEL_TIMEOUT,
+        }
+        handshake_started = time.monotonic()
+        if password:
+            client.connect(
+                alias, **connection, auth_strategy=_PasswordAuth(node.user, password)
+            )
+        else:
+            key_filename = (
+                str(identity) if identity is not None and identity.is_file() else None
+            )
+            client.connect(
+                alias,
+                **connection,
+                key_filename=key_filename,
+                allow_agent=True,
+                look_for_keys=key_filename is None,
+            )
         return client
-    except FleetError:
+    except (FleetError, OSError, ValueError, EOFError, paramiko.SSHException) as exc:
         client.close()
         if proxy is not None:
             proxy.close()
-        raise
-    except (OSError, ValueError, paramiko.SSHException):
-        client.close()
-        if proxy is not None:
-            proxy.close()
-        raise FleetError(
-            "SSH could not authenticate or verify the host; check the connection and credentials",
-            502,
-        ) from None
+        if isinstance(exc, FleetError):
+            raise
+        if (
+            handshake_started is not None
+            and isinstance(exc, paramiko.SSHException)
+            and str(exc) == "No existing session"
+            and time.monotonic() - handshake_started >= _CONNECT_TIMEOUT
+        ):
+            # Paramiko can return from key exchange at its deadline without setting a key.
+            raise _connect_failure(TimeoutError()) from None
+        raise _connect_failure(exc) from None
 
 
-def _remote_script(client, lines: str) -> None:
+def _stderr_summary(stderr: bytearray, secrets: dict[str, str]) -> str:
+    data = bytes(stderr)
+    if len(data) == _STDERR_LIMIT:
+        data = data.rpartition(b"\n")[0]
+    output = data.decode("utf-8", errors="replace")
+    patterns = {value for value in secrets.values() if value}
+    patterns.update(shlex.quote(value) for value in tuple(patterns))
+    summary = redact(output, {str(i): value for i, value in enumerate(patterns)})
+    summary = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", summary)
+    summary = "".join(char for char in summary if char.isprintable() or char.isspace())
+    summary = " ".join(summary.split())
+    normalized = {str(i): " ".join(value.split()) for i, value in enumerate(patterns)}
+    return redact(summary, normalized)[:160]
+
+
+def _drain_stderr(channel: paramiko.Channel, stderr: bytearray) -> None:
+    # Preserve a bounded prefix, but still drain the channel to unblock the server.
+    for _ in range(32):
+        if not channel.recv_stderr_ready():
+            break
+        chunk = channel.recv_stderr(8192)
+        stderr.extend(chunk[: _STDERR_LIMIT - len(stderr)])
+
+
+def _remote_script(
+    client: paramiko.SSHClient, lines: str, secrets: dict[str, str]
+) -> None:
+    stderr = bytearray()
+    expired = Event()
     try:
         transport = client.get_transport()
         if transport is None:
             raise OSError
-        with transport.open_session(timeout=8) as channel:
-            channel.settimeout(8)
-            deadline = time.monotonic() + 15
-            watchdog = Timer(15, channel.close)
+        with transport.open_session(timeout=_CHANNEL_TIMEOUT) as channel:
+            channel.settimeout(_CHANNEL_TIMEOUT)
+            deadline = time.monotonic() + _CHANNEL_TIMEOUT
+
+            def close_on_timeout() -> None:
+                expired.set()
+                channel.close()
+
+            watchdog = Timer(_CHANNEL_TIMEOUT, close_on_timeout)
             watchdog.daemon = True
             watchdog.start()
             try:
@@ -652,15 +860,29 @@ def _remote_script(client, lines: str) -> None:
                 while not channel.exit_status_ready() and time.monotonic() < deadline:
                     if channel.recv_ready():
                         channel.recv(8192)
-                    if channel.recv_stderr_ready():
-                        channel.recv_stderr(8192)
+                    _drain_stderr(channel, stderr)
                     time.sleep(0.02)
-                if not channel.exit_status_ready() or channel.recv_exit_status() != 0:
+                if expired.is_set() or not channel.exit_status_ready():
+                    raise TimeoutError
+                if channel.recv_exit_status() != 0:
                     raise OSError
+            except (OSError, EOFError, paramiko.SSHException):
+                _drain_stderr(channel, stderr)
+                raise
             finally:
                 watchdog.cancel()
-    except (OSError, paramiko.SSHException):
-        raise FleetError("Could not update the remote SSH configuration", 502) from None
+    except (OSError, EOFError, paramiko.SSHException) as exc:
+        if expired.is_set() or _timed_out(exc):
+            raise FleetError(
+                "SSH remote channel or setup command timed out (25s); check container status",
+                504,
+            ) from None
+        summary = _stderr_summary(stderr, secrets)
+        detail = "Could not update the remote SSH configuration"
+        raise FleetError(
+            f"{detail}: {summary}" if summary else f"{detail} ({type(exc).__name__})",
+            502,
+        ) from None
 
 
 def bootstrap_node(
@@ -684,7 +906,7 @@ def bootstrap_node(
         content += _env_script(values)
     try:
         with _connect(scope, fleet, node, password, auth_key, False) as client:
-            _remote_script(client, content)
+            _remote_script(client, content, values | {"SSH password": password})
     finally:
         del password
     return Bootstrap(
@@ -698,5 +920,5 @@ def sync_remote_env(
     scope.require_ssh()
     identity = _identity(scope, node.identity_file) if node.identity_file else None
     with _connect(scope, fleet, node, "", identity, True) as client:
-        _remote_script(client, _env_script(values))
+        _remote_script(client, _env_script(values), values)
     return tuple(sorted(values))

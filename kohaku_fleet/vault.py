@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -28,14 +30,81 @@ LOCK = RLock()
 _MASK = "••••••••"
 
 
+def ensure_private_dir(path: Path) -> None:
+    if os.name == "nt":
+        # Python 3.13's Windows 0700 DACL is not accepted by OpenSSH.
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def restrict_windows_acl(path: Path, inherit: bool) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+        result = subprocess.run(
+            [str(whoami), "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+    except (KeyError, OSError, subprocess.SubprocessError):
+        raise FleetError(
+            "Could not determine the Windows user for a private Fleet file", 500
+        ) from None
+    sid = re.search(rb"\bS-1(?:-\d+)+\b", result.stdout)
+    if sid is None:
+        raise FleetError(
+            "Could not determine the Windows user for a private Fleet file", 500
+        )
+    flags = "OICI" if inherit else ""
+    descriptor = "D:P" + "".join(
+        f"(A;{flags};FA;;;{principal})"
+        for principal in (sid[0].decode("ascii"), "SY", "BA")
+    )
+    buffer = ctypes.c_void_p()
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = api.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    convert.restype = wintypes.BOOL
+    set_security = api.SetFileSecurityW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    set_security.restype = wintypes.BOOL
+    free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    if not convert(descriptor, 1, ctypes.byref(buffer), None):
+        raise FleetError("Could not create a private Windows ACL for Fleet", 500)
+    try:
+        if not set_security(
+            str(path), 0x80000004, buffer
+        ):  # Protected discretionary ACL only.
+            raise FleetError("Could not protect a Fleet file on Windows", 500)
+    finally:
+        free(buffer)
+
+
 def atomic_write(path: Path, data: bytes, mode: int) -> None:
+    _atomic_write(path, data, mode, False)
+
+
+def _atomic_write(path: Path, data: bytes, mode: int, protect_windows: bool) -> None:
     tmp = None
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ensure_private_dir(path.parent)
         with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             tmp = Path(stream.name)
             if os.name != "nt":
                 tmp.chmod(mode)
+            elif protect_windows:
+                restrict_windows_acl(tmp, False)
             stream.write(data)
         tmp.replace(path)
     except OSError:
@@ -59,8 +128,11 @@ def read_object(path: Path) -> dict:
 
 
 def _write_json(path: Path, value: dict) -> None:
-    atomic_write(
-        path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode(), 0o600
+    _atomic_write(
+        path,
+        (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode(),
+        0o600,
+        path.name == "secrets.json",
     )
 
 

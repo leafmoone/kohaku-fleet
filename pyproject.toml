@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kohaku-fleet"
-version = "0.1.0"
+version = "0.1.1"
 description = "SSH compute fleet and credential vault for KohakuTerrarium"
 readme = "README.md"
 license = { text = "MIT" }
