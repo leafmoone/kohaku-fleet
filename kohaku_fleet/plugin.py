@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import logging
+from collections import OrderedDict
+from threading import RLock
+
+from kohakuterrarium.modules.plugin.base import BasePlugin, PluginContext
+from kohakuterrarium.modules.tool.base import BaseTool
+
+from .models import Fleet, FleetError, alias_name, scope_for
+from .runtime_env import refresh_environment
+from .vault import Vault, load_fleet, redact
+
+LOG = logging.getLogger(__name__)
+_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_LOCK = RLock()
+_DOCS = {
+    "ssh": "Use `ssh <alias>` or `scp` for ordinary connections. Run `kt-ssh <alias> '<command>'` to forward opted-in credentials over SSH stdin. `--no-cd` skips the configured remote working directory.",
+    "credentials": "Use environment variable names without echoing their values. Only enabled local credentials are injected. Only explicitly opted-in credentials are forwarded. The remote host can read its own command environment; use trusted nodes.",
+}
+
+
+def clear_prompt_cache(scope_key: str) -> None:
+    with _LOCK:
+        for entry in tuple(_CACHE):
+            if entry[0] == scope_key:
+                del _CACHE[entry]
+
+
+def prompt_content(fleet: Fleet, values: dict[str, str], host_access: bool) -> str:
+    if not host_access:
+        return ""
+    active = [node for node in fleet.nodes if node.active]
+    variables = sorted(
+        {
+            name
+            for entry in fleet.credentials
+            if values.get(entry.env_name)
+            and (entry.enabled_local or entry.forward_to_ssh)
+            for name in (entry.env_name, *entry.aliases)
+        }
+    )
+    if not active and not variables:
+        return ""
+    lines = ["[Fleet & Credentials]"]
+    if active:
+        lines.append(
+            'Active SSH hosts (`ssh <alias>` / `scp`, or `kt-ssh <alias> "<cmd>"` to forward env credentials):'
+        )
+        for node in active:
+            details = ["PRIMARY"] if node.is_primary else []
+            if node.gpu_label:
+                details.append(redact(node.gpu_label, values))
+            if node.workdir:
+                details.append("workdir: " + redact(node.workdir, values)[:120])
+            if node.note:
+                details.append(redact(node.note, values)[:160])
+            alias = redact(alias_name(node.alias), values)
+            lines.append(f"- {alias}" + (f" ({', '.join(details)})" if details else ""))
+    if variables:
+        lines.append(
+            "Available env credentials (NEVER echo or ask for values): "
+            + ", ".join(variables)
+            + "."
+        )
+    return "\n".join(lines)
+
+
+class FleetPlugin(BasePlugin):
+    name = "fleet"
+    doc_prefix = "fleet"
+
+    def contribute_tools(self) -> list[BaseTool]:
+        return []
+
+    def doc_topics(self, context: PluginContext | None) -> list[str]:
+        return list(_DOCS)
+
+    def doc_topic(self, topic: str, context: PluginContext | None) -> str | None:
+        return _DOCS.get(topic)
+
+    async def on_load(self, context: PluginContext) -> None:
+        try:
+            scope = scope_for(None, False, None)
+            if scope.multi_user:
+                refresh_environment(scope, Fleet(), {})
+                return
+            fleet = load_fleet(scope)
+            refresh_environment(scope, fleet, Vault(scope).values(fleet))
+        except FleetError as exc:
+            LOG.warning("Fleet runtime initialization failed (status %s)", exc.status)
+
+    def get_prompt_content(self, context: PluginContext) -> str | None:
+        try:
+            scope = scope_for(None, False, None)
+            if scope.multi_user:
+                return None
+            fleet = load_fleet(scope)
+            key = (scope.key, context.session_id)
+            if fleet.pin_prompt_per_session and context.session_id:
+                with _LOCK:
+                    if key in _CACHE:
+                        return _CACHE[key] or None
+                    prompt = prompt_content(fleet, Vault(scope).values(fleet), True)
+                    while len(_CACHE) >= 512:
+                        _CACHE.popitem(last=False)
+                    _CACHE[key] = prompt
+                    return prompt or None
+            return prompt_content(fleet, Vault(scope).values(fleet), True) or None
+        except FleetError as exc:
+            LOG.warning("Could not render Fleet prompt (status %s)", exc.status)
+            return None

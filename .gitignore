@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Frontend temp
+node_modules/
+
+# Project local memory & dev traces
+MEMORY.md
+todo.md
+plan.md
+*.log
+.DS_Store
+Thumbs.db

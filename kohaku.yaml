@@ -1,0 +1,35 @@
+name: kohaku-fleet
+version: 0.1.0
+framework: ">=2.2.0,<3.0.0"
+license: MIT
+author: leafmoone
+description: Manage trusted SSH compute hosts and environment credentials in KohakuTerrarium.
+repository: https://github.com/leafmoone/kohaku-fleet
+python_dependencies: ["PyYAML>=6", "keyring>=24", "paramiko>=3.4"]
+ui:
+  sdk: ">=1.2,<2"
+  root: ui
+  entry: ui/index.js
+  styles: [ui/style.css]
+  i18n: { en: ui/i18n/en.json, zh-CN: ui/i18n/zh-CN.json, zh-TW: ui/i18n/zh-TW.json }
+  handler: kohaku_fleet.ui_owner:PackageUI
+  api: kohaku_fleet.api:router
+  contributes:
+    - { id: fleet-studio, kind: tab, title: 'i18n:nav.studio', label: 'Fleet & Vault', icon: server, order: 46 }
+    - { id: fleet-settings, kind: settings, title: 'i18n:settings.title', label: 'Fleet & Vault', order: 59 }
+    - { id: fleet-status, kind: status-item, title: 'i18n:status.title', label: Fleet, order: 43 }
+    - { id: open-fleet, kind: command, title: 'i18n:cmd.openStudio', label: 'Open Fleet & Vault', shortcut: Ctrl+Alt+F }
+    - kind: overlay
+      id: stage
+      label: Fleet Stage
+      title: 'i18n:status.title'
+      owner: package
+      anchor: top-left
+      width: 1
+      height: 1
+      draggable: false
+      resizable: false
+      clickThrough: true
+      defaultVisible: true
+plugins:
+  - { name: fleet, module: kohaku_fleet.plugin, class: FleetPlugin }

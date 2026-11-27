@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict, replace
+
+from kohakuterrarium.api.ext import UICallContext
+from kohakuterrarium.modules.ui_owner import (
+    OwnerArgumentError,
+    OwnerForbiddenError,
+    UIOwnerMixin,
+)
+
+from . import ssh_manager as ssh
+from .models import (
+    Credential,
+    Fleet,
+    FleetError,
+    Node,
+    Scope,
+    alias_name,
+    credential_record,
+    flag,
+    node_record,
+    now,
+    scope_for,
+    secret_value,
+    unique_names,
+)
+from .plugin import clear_prompt_cache, prompt_content
+from .runtime_env import refresh_environment
+from .vault import (
+    LOCK,
+    Vault,
+    credential_state,
+    environment,
+    load_fleet,
+    redact,
+    save_fleet,
+)
+
+LOG = logging.getLogger(__name__)
+_CREDENTIAL_FIELDS = ("label", "aliases", "enabled_local", "forward_to_ssh")
+_NODE_FIELDS = (
+    "host",
+    "port",
+    "user",
+    "identity_file",
+    "proxy_jump",
+    "workdir",
+    "gpu_label",
+    "note",
+    "active",
+    "is_primary",
+)
+
+
+def _scope(context: UICallContext | None) -> Scope:
+    if context is None:
+        return scope_for(None, False, None)
+    return scope_for(context.user_id, context.is_admin, context.multi_user)
+
+
+def _masked_nodes(nodes: tuple[Node, ...], values: dict[str, str]) -> list[dict]:
+    return [
+        {
+            key: redact(value, values) if isinstance(value, str) else value
+            for key, value in asdict(node).items()
+        }
+        for node in nodes
+    ]
+
+
+def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
+    values = vault.values(fleet)
+    creds = credential_state(fleet, values)
+    for credential in creds:
+        credential["label"] = redact(credential["label"], values)
+    return {
+        "storage_backend": vault.backend,
+        "pin_prompt_per_session": fleet.pin_prompt_per_session,
+        "ssh_pubkeys": ssh.list_ssh_pubkeys(scope) if scope.may_use_ssh else [],
+        "credentials": creds,
+        "nodes": _masked_nodes(fleet.nodes, values),
+        "overview": {
+            "active_node_count": sum(node.active for node in fleet.nodes),
+            "total_node_count": len(fleet.nodes),
+            "primary_alias": redact(
+                next((node.alias for node in fleet.nodes if node.is_primary), ""),
+                values,
+            ),
+            "active_cred_count": sum(
+                bool(values.get(cred.env_name))
+                and (cred.enabled_local or cred.forward_to_ssh)
+                for cred in fleet.credentials
+            ),
+            "prompt_preview": prompt_content(fleet, values, not scope.multi_user),
+        },
+    }
+
+
+def _update_record(entries: tuple, row: Credential | Node, name: str) -> tuple:
+    lookup = getattr(row, name)
+    if any(getattr(entry, name) == lookup for entry in entries):
+        return tuple(
+            row if getattr(entry, name) == lookup else entry for entry in entries
+        )
+    return (*entries, row)
+
+
+def _set_node(fleet: Fleet, node: Node) -> Fleet:
+    entries = _update_record(fleet.nodes, node, "alias")
+    if node.is_primary:
+        entries = tuple(
+            replace(entry, is_primary=False)
+            if entry.alias != node.alias and entry.is_primary
+            else entry
+            for entry in entries
+        )
+    return replace(fleet, nodes=entries)
+
+
+def _scope_transition(scope: Scope, before: Fleet, after: Fleet) -> None:
+    changed = {node.alias: node for node in after.nodes}
+    for old in before.nodes:
+        new = changed.get(old.alias)
+        if new is None or (old.host, old.port) != (new.host, new.port):
+            ssh.clear_managed_fingerprint(scope, old)
+    ssh.sync_config(scope, after)
+    save_fleet(scope, after)
+
+
+def _credential_action(
+    scope: Scope, fleet: Fleet, vault: Vault, action: str, payload: dict
+) -> Fleet:
+    if action == "upsert_credential":
+        from .models import env_name
+
+        name = env_name(payload.get("env_name"))
+        old = next(
+            (entry for entry in fleet.credentials if entry.env_name == name),
+            Credential(name),
+        )
+        credential = credential_record(
+            asdict(old)
+            | {key: payload[key] for key in _CREDENTIAL_FIELDS if key in payload}
+            | {"updated_at": now()}
+        )
+        updated = replace(
+            fleet, credentials=_update_record(fleet.credentials, credential, "env_name")
+        )
+        unique_names(updated.credentials)
+        if "secret_value" in payload:
+            value = secret_value(payload["secret_value"], "credential value")
+            if value:
+                vault.set(name, value)
+    elif action == "toggle_credential":
+        old = fleet.credential(payload.get("env_name"))
+        credential = credential_record(
+            asdict(old)
+            | {
+                key: payload[key]
+                for key in ("enabled_local", "forward_to_ssh")
+                if key in payload
+            }
+            | {"updated_at": now()}
+        )
+        updated = replace(
+            fleet, credentials=_update_record(fleet.credentials, credential, "env_name")
+        )
+    else:
+        old = fleet.credential(payload.get("env_name"))
+        vault.set(old.env_name, "")
+        updated = replace(
+            fleet,
+            credentials=tuple(entry for entry in fleet.credentials if entry != old),
+        )
+    save_fleet(scope, updated)
+    refresh_environment(scope, updated, vault.values(updated))
+    return updated
+
+
+def _node_action(scope: Scope, fleet: Fleet, action: str, payload: dict) -> Fleet:
+    scope.require_ssh()
+    alias = alias_name(payload.get("alias"))
+    if action == "delete_node":
+        old = fleet.node(alias)
+        updated = replace(
+            fleet, nodes=tuple(node for node in fleet.nodes if node != old)
+        )
+    else:
+        if action == "upsert_node":
+            old = next((node for node in fleet.nodes if node.alias == alias), None)
+            fields = {key: payload[key] for key in _NODE_FIELDS if key in payload}
+        else:
+            old = fleet.node(alias)
+            allowed = (
+                ("workdir", "note")
+                if action == "quick_swap_node"
+                else ("active", "is_primary")
+            )
+            fields = {key: payload[key] for key in allowed if key in payload}
+        raw = payload.get("raw_ssh_cmd")
+        if action == "quick_swap_node" or (action == "upsert_node" and raw):
+            parsed = ssh.parse_ssh_command(raw)
+            if not parsed["identity_file"]:
+                parsed["identity_file"] = fields.get(
+                    "identity_file", old.identity_file if old else ""
+                )
+            fields |= parsed
+        node = node_record((asdict(old) if old else {"alias": alias}) | fields)
+        if old is not None and (old.host, old.port, old.user) != (
+            node.host,
+            node.port,
+            node.user,
+        ):
+            node = replace(
+                node, last_status="", last_gpu_summary="", last_checked_at=""
+            )
+        updated = _set_node(fleet, node)
+    _scope_transition(scope, fleet, updated)
+    return updated
+
+
+def apply_action(scope: Scope, action: str, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise FleetError("Expected a Fleet action object")
+    with LOCK:
+        fleet = load_fleet(scope)
+        vault = Vault(scope)
+        if action in ("upsert_credential", "toggle_credential", "delete_credential"):
+            fleet = _credential_action(scope, fleet, vault, action, payload)
+        elif action in ("upsert_node", "quick_swap_node", "toggle_node", "delete_node"):
+            fleet = _node_action(scope, fleet, action, payload)
+        elif action == "save_preferences":
+            fleet = replace(
+                fleet,
+                pin_prompt_per_session=flag(
+                    payload.get("pin_prompt_per_session"), "pin_prompt_per_session"
+                ),
+            )
+            save_fleet(scope, fleet)
+            if not fleet.pin_prompt_per_session:
+                clear_prompt_cache(scope.key)
+        elif action == "refresh_prompt_cache":
+            clear_prompt_cache(scope.key)
+        else:
+            raise FleetError("Unknown Fleet action")
+        return state_for(scope, fleet, vault)
+
+
+def import_action(
+    scope: Scope, dry_run: bool, selected_aliases: list[str] | None
+) -> dict:
+    scope.require_ssh()
+    with LOCK:
+        fleet = load_fleet(scope)
+        candidates = ssh.import_ssh_config(scope, fleet)
+        vault = Vault(scope)
+        imported = 0
+        if not dry_run:
+            selected = set(selected_aliases or ())
+            items = tuple(node for node in candidates if node.alias in selected)
+            if items:
+                updated = replace(fleet, nodes=(*fleet.nodes, *items))
+                _scope_transition(scope, fleet, updated)
+                fleet = updated
+                imported = len(items)
+        return {
+            "candidates": _masked_nodes(candidates, vault.values(fleet)),
+            "imported": imported,
+            "state": state_for(scope, fleet, vault),
+        }
+
+
+def _probe_update(
+    fleet: Fleet, node: Node, probe: ssh.Probe, values: dict[str, str]
+) -> Fleet:
+    return _set_node(
+        fleet,
+        replace(
+            node,
+            gpu_label=node.gpu_label or redact(probe.gpu_label, values),
+            last_gpu_summary=redact(probe.gpu_summary, values),
+            last_status=probe.status,
+            last_checked_at=now(),
+        ),
+    )
+
+
+def probe_action(scope: Scope, alias: str) -> dict:
+    scope.require_ssh()
+    with LOCK:
+        fleet = load_fleet(scope)
+        node = fleet.node(alias)
+    probe = ssh.probe_node(scope, fleet, node)
+    with LOCK:
+        fleet = load_fleet(scope)
+        current = fleet.node(alias)
+        vault = Vault(scope)
+        values = vault.values(fleet)
+        if (
+            current.host == node.host
+            and current.port == node.port
+            and current.user == node.user
+        ):
+            fleet = _probe_update(fleet, current, probe, values)
+            save_fleet(scope, fleet)
+        return {
+            "ok": probe.status == "online",
+            "status": probe.status,
+            "gpu_summary": redact(probe.gpu_summary, values),
+            "detail": probe.detail,
+            "state": state_for(scope, fleet, vault),
+        }
+
+
+def bootstrap_action(
+    scope: Scope, alias: str, password: str, path: str, sync: bool
+) -> dict:
+    scope.require_ssh()
+    with LOCK:
+        fleet = load_fleet(scope)
+        node = fleet.node(alias)
+        vault = Vault(scope)
+        values = vault.values(fleet)
+    try:
+        result = ssh.bootstrap_node(
+            scope, fleet, node, password, path, sync, environment(fleet, values, True)
+        )
+    finally:
+        del password
+    with LOCK:
+        fleet = load_fleet(scope)
+        current = fleet.node(alias)
+        if (node.host, node.port, node.user) != (
+            current.host,
+            current.port,
+            current.user,
+        ):
+            raise FleetError(
+                "Node changed during setup; review its connection before retrying", 409
+            )
+        updated = _set_node(fleet, replace(current, identity_file=result.identity))
+        _scope_transition(scope, fleet, updated)
+    probe = probe_action(scope, alias)
+    return {
+        "ok": result.key_authorized,
+        "key_authorized": result.key_authorized,
+        "env_synced": sync,
+        "gpu_summary": probe["gpu_summary"],
+        "detail": probe["detail"],
+        "state": probe["state"],
+    }
+
+
+def sync_action(scope: Scope, alias: str) -> dict:
+    scope.require_ssh()
+    with LOCK:
+        fleet = load_fleet(scope)
+        node = fleet.node(alias)
+        values = environment(fleet, Vault(scope).values(fleet), True)
+    variables = ssh.sync_remote_env(scope, fleet, node, values)
+    return {
+        "ok": True,
+        "synced_vars": list(variables),
+        "detail": "Remote environment file synchronized",
+    }
+
+
+class PackageUI(UIOwnerMixin):
+    def __init__(self) -> None:
+        try:
+            scope = _scope(None)
+            with LOCK:
+                fleet = load_fleet(scope) if not scope.multi_user else Fleet()
+                refresh_environment(
+                    scope,
+                    fleet,
+                    Vault(scope).values(fleet) if not scope.multi_user else {},
+                )
+        except (OSError, FleetError) as exc:
+            LOG.warning("Fleet runtime startup failed (%s)", type(exc).__name__)
+
+    def ui_state(self, context: UICallContext | None = None) -> dict:
+        scope = _scope(context)
+        if scope.multi_user and scope.user_id is None:
+            return {
+                "storage_backend": "file",
+                "pin_prompt_per_session": True,
+                "ssh_pubkeys": [],
+                "credentials": [],
+                "nodes": [],
+                "overview": {
+                    "active_node_count": 0,
+                    "total_node_count": 0,
+                    "primary_alias": "",
+                    "active_cred_count": 0,
+                    "prompt_preview": "",
+                },
+            }
+        with LOCK:
+            return state_for(scope, load_fleet(scope), Vault(scope))
+
+    def ui_call(
+        self, action: str, args: dict, context: UICallContext | None = None
+    ) -> dict:
+        scope = _scope(context)
+        try:
+            state = apply_action(scope, action, args)
+        except FleetError as exc:
+            error = OwnerForbiddenError if exc.status == 403 else OwnerArgumentError
+            raise error(str(exc)) from None
+        except OSError:
+            raise OwnerArgumentError(
+                "An SSH configuration file could not be updated"
+            ) from None
+        self.ui_emit(
+            "state", state, user_id=scope.user_id if scope.multi_user else None
+        )
+        return state
