@@ -537,17 +537,23 @@ class ColabManager:
             message = "Managed Chromium/Chrome/Edge browser could not start; close conflicting Colab login windows or install Chromium."
             if isinstance(exc, BrowserUnavailableError):
                 cause = exc.__cause__ or exc.__context__
-                missing = re.search(
-                    r"\bplaywright(?: package)?(?:, which)? (?:is )?(?:not installed|not found|missing)\b"
-                    r"|no module named ['\"]playwright['\"]|missing (?:the )?playwright package\b",
-                    detail,
-                ) is not None
+                missing = (
+                    re.search(
+                        r"\bplaywright(?: package)?(?:, which)? (?:is )?(?:not installed|not found|missing)\b"
+                        r"|no module named ['\"]playwright['\"]|missing (?:the )?playwright package\b",
+                        detail,
+                    )
+                    is not None
+                )
                 if isinstance(cause, ImportError):
-                    missing = isinstance(cause, ModuleNotFoundError) and cause.name == 'playwright'
+                    missing = (
+                        isinstance(cause, ModuleNotFoundError)
+                        and cause.name == "playwright"
+                    )
                     if not missing:
-                        message = 'Playwright could not be imported in the active KohakuTerrarium runtime; repair or reinstall playwright and its dependencies.'
+                        message = "Playwright could not be imported in the active KohakuTerrarium runtime; repair or reinstall playwright and its dependencies."
                 if missing:
-                    message = 'Playwright is not installed in the active KohakuTerrarium runtime; install playwright or reinstall kohaku-fleet.'
+                    message = "Playwright is not installed in the active KohakuTerrarium runtime; install playwright or reinstall kohaku-fleet."
             err = FleetError(message, 503)
             self._record_error(s, action, err)
             raise err from None
