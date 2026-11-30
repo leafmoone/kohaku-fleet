@@ -13,7 +13,11 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from filelock import FileLock, Timeout
-from kohakuterrarium.browser.errors import BrowserError
+from kohakuterrarium.browser.errors import (
+    BrowserError,
+    BrowserLaunchError,
+    BrowserUnavailableError,
+)
 from kohakuterrarium.browser.options import BrowserOptions
 from kohakuterrarium.browser.profiles import claim_profile
 from kohakuterrarium.browser.session import BrowserSession
@@ -231,6 +235,8 @@ class ColabAuth:
         )
         try:
             result = await browser.evaluate(script)
+        except (BrowserLaunchError, BrowserUnavailableError):
+            raise
         except BrowserError:
             raise FleetError(
                 "Colab page request interrupted; refresh to reconcile", 502

@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from filelock import FileLock, Timeout
+from kohakuterrarium.browser.errors import BrowserLaunchError, BrowserUnavailableError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .colab_auth import ColabAuth
@@ -434,6 +435,17 @@ class ColabManager:
             result[k] = redact(result[k], sensitive)[:16384]
         return result
 
+    def _record_error(self, s: Snapshot | None, action: str, err: FleetError) -> None:
+        if s is None:
+            return
+        s.last_error = str(err)
+        s.quota.stale = True
+        if action == "finish_login" and self.auth.visible is not None:
+            s.auth_state = "logging_in"
+        elif action == "refresh_status" and err.status in (401, 403):
+            s.auth_state = "error"
+        self.save(s)
+
     async def action(self, action: str, payload: dict, agent: bool) -> dict:
         if self.scope.multi_user:
             raise FleetError("Colab host profiles require single-user mode", 403)
@@ -519,6 +531,26 @@ class ColabManager:
             return self.state()
         except ValidationError:
             raise FleetError("Invalid Colab action parameters", 422) from None
+        except (BrowserUnavailableError, BrowserLaunchError) as exc:
+            # A missing Chromium error can also recommend `playwright install chromium`.
+            detail = str(exc).casefold()
+            message = "Managed Chromium/Chrome/Edge browser could not start; close conflicting Colab login windows or install Chromium."
+            if isinstance(exc, BrowserUnavailableError):
+                cause = exc.__cause__ or exc.__context__
+                missing = re.search(
+                    r"\bplaywright(?: package)?(?:, which)? (?:is )?(?:not installed|not found|missing)\b"
+                    r"|no module named ['\"]playwright['\"]|missing (?:the )?playwright package\b",
+                    detail,
+                ) is not None
+                if isinstance(cause, ImportError):
+                    missing = isinstance(cause, ModuleNotFoundError) and cause.name == 'playwright'
+                    if not missing:
+                        message = 'Playwright could not be imported in the active KohakuTerrarium runtime; repair or reinstall playwright and its dependencies.'
+                if missing:
+                    message = 'Playwright is not installed in the active KohakuTerrarium runtime; install playwright or reinstall kohaku-fleet.'
+            err = FleetError(message, 503)
+            self._record_error(s, action, err)
+            raise err from None
         except Exception as exc:  # noqa: BLE001 - Browser diagnostics can contain secrets.
             err = (
                 exc
@@ -528,14 +560,7 @@ class ColabManager:
                     502,
                 )
             )
-            if s is not None:
-                s.last_error = str(err)
-                s.quota.stale = True
-                if action == "finish_login" and self.auth.visible is not None:
-                    s.auth_state = "logging_in"
-                elif action == "refresh_status" and err.status in (401, 403):
-                    s.auth_state = "error"
-                self.save(s)
+            self._record_error(s, action, err)
             raise err from None
         finally:
             lock.release()
