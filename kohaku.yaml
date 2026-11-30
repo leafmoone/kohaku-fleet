@@ -32,4 +32,7 @@ ui:
       clickThrough: true
       defaultVisible: true
 plugins:
-  - { name: fleet, module: kohaku_fleet.plugin, class: FleetPlugin }
+  - name: fleet
+    module: kohaku_fleet.plugin
+    class: FleetPlugin
+    description: "SSH compute cluster & GPU/DCU node manager with live telemetry"

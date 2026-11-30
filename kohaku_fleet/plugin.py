@@ -69,7 +69,15 @@ def prompt_content(fleet: Fleet, values: Mapping[str, str], host_access: bool) -
 
 class FleetPlugin(BasePlugin):
     name = "fleet"
+    description = "SSH compute cluster & GPU/DCU node manager with live telemetry"
     doc_prefix = "fleet"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_summary = ""
+
+    def on_disable(self) -> None:
+        self._last_summary = ""
 
     def contribute_tools(self) -> list[BaseTool]:
         return []
@@ -101,18 +109,20 @@ class FleetPlugin(BasePlugin):
             if fleet.pin_prompt_per_session and context.session_id:
                 with _LOCK:
                     if key in _CACHE:
-                        return _CACHE[key] or None
+                        self._last_summary = _CACHE[key]
+                        return self._last_summary or None
                     prompt = prompt_content(
                         fleet, Vault(scope).redaction_secrets(fleet), True
                     )
                     while len(_CACHE) >= 512:
                         _CACHE.popitem(last=False)
                     _CACHE[key] = prompt
-                    return prompt or None
-            return (
-                prompt_content(fleet, Vault(scope).redaction_secrets(fleet), True)
-                or None
-            )
+                    self._last_summary = prompt
+            else:
+                self._last_summary = prompt_content(
+                    fleet, Vault(scope).redaction_secrets(fleet), True
+                )
+            return self._last_summary or None
         except FleetError as exc:
             LOG.warning("Could not render Fleet prompt (status %s)", exc.status)
             return None
