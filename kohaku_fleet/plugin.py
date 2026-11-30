@@ -19,7 +19,7 @@ _CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
 _LOCK = RLock()
 _DOCS = {
     "colab": (
-        "Open Colab login in Fleet, sign in to your Google account and finish binding. Binding allows this single-user host agent to start billable GPU sessions. "
+        "Open Colab login in Fleet, sign in with the intended account in the dedicated system browser, close that window, then click Complete Login. Binding allows this single-user host agent to start billable GPU sessions. "
         "No OAuth client or additional spend configuration is required. Use status for balance, hourly rate and active lease IDs; null means unknown. "
         "Acquire gpu=T4|L4|A100, alias=colab, max_retries=0..3. Exec runs shell in the verified kernel. "
         "Use forward_credentials=true only for trusted code to include opted-in Fleet variables. "

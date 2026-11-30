@@ -9,6 +9,8 @@ import secrets
 import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
+from subprocess import DEVNULL, Popen
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -19,13 +21,25 @@ from kohakuterrarium.browser.errors import (
     BrowserUnavailableError,
 )
 from kohakuterrarium.browser.options import BrowserOptions
-from kohakuterrarium.browser.profiles import claim_profile
+from kohakuterrarium.browser.profiles import ProfileClaim, claim_profile
 from kohakuterrarium.browser.session import BrowserSession
 
+from .colab_browser import (
+    NativeLauncher,
+    installed_browsers,
+    profile_in_use,
+    validate_pinned_browser,
+)
 from .models import FleetError, Scope
 from .vault import ensure_private_dir, restrict_windows_acl
 
 COLAB = "https://colab.research.google.com"
+CLOSE_LOGIN = (
+    "Please close the Colab login browser window first, then click Complete Login."
+)
+PROFILE_BUSY = (
+    "The Colab profile is in use. Close its browser window before continuing."
+)
 _HOSTS = (
     "colab.research.google.com",
     "accounts.google.com",
@@ -123,25 +137,61 @@ _PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) =
 }"""
 
 
+def find_system_browser() -> str:
+    for candidate in installed_browsers():
+        return str(candidate)
+    raise FleetError(
+        "No supported system Chrome or Edge browser was found for Colab login.", 503
+    )
+
+
 class ColabAuth:
     def __init__(self, scope: Scope) -> None:
         self.scope = scope
         self.profile = scope.root / "colab-profile"
-        self.visible: BrowserSession | None = None
         self.current: BrowserSession | None = None
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.expiry: asyncio.TimerHandle | None = None
-        self.profile_lock = FileLock(
-            str(scope.root / "colab-profile.lock"), thread_local=False
+        self.native_proc: Popen | None = None
+        self.browser_exe = ""
+        self.browser_target = ""
+        self.launcher: NativeLauncher | None = None
+        self.login_id = ""
+
+    @property
+    def pending_login(self) -> bool:
+        return bool(self.login_id)
+
+    def is_profile_in_use(self) -> bool:
+        if self.native_proc is not None and self.native_proc.poll() is None:
+            return True
+        if self.launcher is not None and self.launcher.running():
+            return True
+        return profile_in_use(self.profile)
+
+    def select_browser(self) -> str:
+        self.browser_exe = (
+            validate_pinned_browser(self.browser_exe)
+            if self.browser_exe
+            else find_system_browser()
         )
+        target = str(Path(self.browser_exe).resolve(strict=True))
+        if self.browser_target and Path(target) != Path(self.browser_target):
+            raise FleetError(
+                "The system browser launcher has changed target. Restore the browser used for this Colab profile.",
+                503,
+            )
+        self.browser_target = target
+        return self.browser_exe
 
-    def _claim(self) -> None:
+    def _profile_guard(self) -> FileLock:
+        lock = FileLock(str(self.scope.root / "colab-profile.lock"), thread_local=False)
+
         try:
-            self.profile_lock.acquire(timeout=0)
+            lock.acquire(timeout=0)
         except Timeout:
-            raise FleetError("Colab profile is open in another process", 409) from None
+            raise FleetError(PROFILE_BUSY, 409) from None
+        return lock
 
-    def _browser(self, headless: bool) -> BrowserSession:
+    def _prepare_profile(self) -> None:
         if (
             self.profile.is_symlink()
             or self.profile.resolve() != self.profile.absolute()
@@ -150,11 +200,15 @@ class ColabAuth:
         ensure_private_dir(self.profile)
         if os.name == "nt":
             restrict_windows_acl(self.profile, True)
+
+    def _browser(self) -> BrowserSession:
+        self._prepare_profile()
         return BrowserSession(
             BrowserOptions.from_mapping(
                 {
                     "profile_dir": str(self.profile),
-                    "headless": headless,
+                    "headless": True,
+                    "executable_path": self.select_browser(),
                     "allow_hosts": list(_HOSTS),
                     "allow_private": False,
                     "allow_loopback": False,
@@ -173,43 +227,61 @@ class ColabAuth:
             raise FleetError("Colab page unavailable; check browser and network", 502)
 
     async def open(self) -> None:
-        if self.visible:
-            return
-        self._claim()
-        self.loop = asyncio.get_running_loop()
+        lock = self._profile_guard()
         try:
-            browser = self._browser(False)
-            self.visible = browser
-            await self._navigate(browser, "0")
-            self.expiry = self.loop.call_later(
-                300, lambda: asyncio.create_task(self.close())
-            )
-        except BaseException:
-            await self.close()
-            raise
-
-    async def close(self) -> None:
-        if self.expiry:
-            self.expiry.cancel()
-            self.expiry = None
-        browser, self.visible = self.visible, None
-        try:
-            if browser:
-                await browser.close()
+            if await asyncio.to_thread(self.is_profile_in_use):
+                if self.pending_login:
+                    return
+                raise FleetError(PROFILE_BUSY, 409)
+            exe = self.select_browser()
+            self._prepare_profile()
+            # Do not overlap an asynchronously closing KT-managed browser.
+            claim = await self._claim_for_native()
+            try:
+                # No await between spawn and recording the handle while we own the profile claim.
+                self.native_proc = Popen(  # noqa: ASYNC220
+                    [
+                        exe,
+                        f"--user-data-dir={self.profile}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        COLAB + "/",
+                    ],
+                    shell=False,
+                    stdin=DEVNULL,
+                    stdout=DEVNULL,
+                    stderr=DEVNULL,
+                )
+            except OSError:
+                raise FleetError(
+                    "Could not open the system browser for Colab login.", 503
+                ) from None
+            finally:
+                claim.drop()
+            self.launcher = NativeLauncher.capture(self.native_proc.pid)
+            self.login_id = secrets.token_hex(16)
         finally:
-            if self.current is None and self.profile_lock.is_locked:
-                self.profile_lock.release()
-            self.loop = None
+            lock.release()
+
+    async def _claim_for_native(self) -> ProfileClaim:
+        try:
+            return await claim_profile(str(self.profile))
+        except BrowserUnavailableError:
+            raise FleetError(PROFILE_BUSY, 409) from None
+
+    def close(self) -> None:
+        # The user owns the native window. Do not kill browser processes on cancel.
+        self.login_id = ""
+        self.native_proc = None
 
     @asynccontextmanager
-    async def page(self, user: str) -> AsyncIterator[None]:
-        if self.visible:
-            yield
-            return
-        self._claim()
+    async def page(self, user: str, busy_message: str) -> AsyncIterator[None]:
+        lock = self._profile_guard()
         browser = None
         try:
-            browser = self._browser(True)
+            if await asyncio.to_thread(self.is_profile_in_use):
+                raise FleetError(busy_message, 409)
+            browser = self._browser()
             await self._navigate(browser, user)
             self.current = browser
             yield
@@ -219,10 +291,10 @@ class ColabAuth:
                 if browser:
                     await browser.close()
             finally:
-                self.profile_lock.release()
+                lock.release()
 
     async def call(self, action: Action, params: dict) -> dict:
-        browser = self.visible or self.current
+        browser = self.current
         if browser is None:
             raise FleetError("Colab session is closed", 409)
         nonce = secrets.token_hex(16)
@@ -279,19 +351,26 @@ class ColabAuth:
         )
 
     async def forget(self) -> None:
-        await self.close()
-        self._claim()
+        lock = self._profile_guard()
         try:
+            if await asyncio.to_thread(self.is_profile_in_use):
+                raise FleetError(
+                    "Close the Colab login browser window before forgetting login.", 409
+                )
             if self.profile.exists():
                 if (
                     self.profile.is_symlink()
                     or self.profile.resolve() != self.profile.absolute()
                 ):
                     raise FleetError("Unsafe profile cleanup path", 403)
-                claim = await claim_profile(str(self.profile))
+                claim = await self._claim_for_native()
                 try:
                     await asyncio.to_thread(shutil.rmtree, self.profile)
                 finally:
                     claim.drop()
+            self.close()
+            self.browser_exe = ""
+            self.browser_target = ""
+            self.launcher = None
         finally:
-            self.profile_lock.release()
+            lock.release()

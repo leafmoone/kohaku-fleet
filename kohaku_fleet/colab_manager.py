@@ -15,7 +15,8 @@ from filelock import FileLock, Timeout
 from kohakuterrarium.browser.errors import BrowserLaunchError, BrowserUnavailableError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .colab_auth import ColabAuth
+from .colab_auth import CLOSE_LOGIN, PROFILE_BUSY, ColabAuth
+from .colab_browser import NativeLauncher
 from .colab_provider import GPU_VERIFY, kernel_exec
 from .models import FleetError, Scope, alias_name, now
 from .vault import (
@@ -117,6 +118,10 @@ class Snapshot(Body):
         "unauthenticated"
     )
     subject: str = ""
+    browser_executable: str = ""
+    browser_target: str = ""
+    launcher: NativeLauncher | None = None
+    login_id: str = ""
     user: Annotated[str, Field(pattern=r"^[0-9]{1,3}$")] = "0"
     account_hint: str = ""
     last_error: str = ""
@@ -125,7 +130,16 @@ class Snapshot(Body):
 
     def public(self, enabled: bool) -> dict:
         result = self.model_dump(
-            exclude={"leases", "subject", "before_login", "user"}
+            exclude={
+                "leases",
+                "subject",
+                "before_login",
+                "user",
+                "browser_executable",
+                "browser_target",
+                "launcher",
+                "login_id",
+            }
         ) | {
             "enabled": enabled,
             "leases": [l.public() for l in self.leases],
@@ -195,10 +209,7 @@ class ColabManager:
     def state(self) -> dict:
         if self.scope.multi_user:
             return Snapshot().public(False)
-        s = self.load()
-        if s.auth_state == "logging_in" and self.auth.visible is None:
-            s.auth_state = s.before_login
-        return s.public(True)
+        return self.load().public(True)
 
     def target(self, s: Snapshot, lid: str | None, alias: str | None) -> Lease:
         if bool(alias) == bool(lid):
@@ -440,13 +451,26 @@ class ColabManager:
             return
         s.last_error = str(err)
         s.quota.stale = True
-        if action == "finish_login" and self.auth.visible is not None:
+        if action == "finish_login" and (s.login_id or self.auth.pending_login):
             s.auth_state = "logging_in"
         elif action == "refresh_status" and err.status in (401, 403):
             s.auth_state = "error"
         self.save(s)
 
+    async def _forget(self) -> None:
+        await self.auth.forget()
+        self.save(Snapshot())
+
+    async def aclose(self) -> None:
+        if self.auth.pending_login:
+            await self._action("cancel_login", {}, False, self.auth.login_id)
+
     async def action(self, action: str, payload: dict, agent: bool) -> dict:
+        return await self._action(action, payload, agent, None)
+
+    async def _action(
+        self, action: str, payload: dict, agent: bool, owned_login: str | None
+    ) -> dict:
         if self.scope.multi_user:
             raise FleetError("Colab host profiles require single-user mode", 403)
         if agent and action not in (
@@ -457,15 +481,6 @@ class ColabManager:
             "release",
         ):
             raise FleetError("Agent cannot change the bound account", 403)
-        loop = self.auth.loop
-        if loop and loop is not asyncio.get_running_loop():
-            if not loop.is_running():
-                raise FleetError("Colab login session is closing", 409)
-            return await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(
-                    self.action(action, payload, agent), loop
-                )
-            )
         ensure_private_dir(self.scope.root)
         lock = FileLock(str(self.scope.root / "colab.lock"), thread_local=False)
         try:
@@ -478,36 +493,92 @@ class ColabManager:
             if action not in ("acquire", "release", "exec") and payload:
                 raise FleetError("Unexpected Colab parameters")
             if action == "status":
-                return self.state()
+                return s.public(True)
+            if self.auth.pending_login and self.auth.login_id != s.login_id:
+                self.auth.close()
+            if owned_login is not None and s.login_id != owned_login:
+                return s.public(True)
+            self.auth.browser_exe = s.browser_executable
+            self.auth.browser_target = s.browser_target
+            self.auth.launcher = s.launcher
             if action == "open_login":
+                if (
+                    s.auth_state == "logging_in"
+                    and s.browser_executable
+                    and s.login_id
+                    and await asyncio.to_thread(self.auth.is_profile_in_use)
+                ):
+                    # An explicit reopen transfers cleanup ownership, not the browser process.
+                    if self.auth.login_id != s.login_id:
+                        self.auth.login_id = uuid4().hex
+                        s.login_id = self.auth.login_id
+                        self.save(s)
+                    return s.public(True)
                 if s.auth_state != "logging_in":
                     s.before_login = s.auth_state
                 await self.auth.open()
+                s.browser_executable = self.auth.browser_exe
+                s.browser_target = self.auth.browser_target
+                s.launcher = self.auth.launcher
+                s.login_id = self.auth.login_id
                 s.auth_state = "logging_in"
             elif action == "finish_login":
-                if self.auth.visible is None:
+                if s.auth_state != "logging_in":
                     raise FleetError("Open the Colab login window first", 409)
-                await self.refresh(s, True)
-                await self.auth.close()
+                async with self.auth.page(s.user, CLOSE_LOGIN):
+                    s.browser_executable = self.auth.browser_exe
+                    s.browser_target = self.auth.browser_target
+                    await self.refresh(s, True)
+                self.auth.close()
+                s.launcher = None
+                self.auth.launcher = None
+                s.login_id = ""
             elif action == "cancel_login":
-                await self.auth.close()
-                if s.auth_state == "logging_in":
-                    s.auth_state = s.before_login
+                self.auth.close()
+                s.login_id = ""
+                s.auth_state = "authenticated" if s.subject else "unauthenticated"
             elif action == "forget_login":
                 if any(l.live for l in s.leases):
+                    if await asyncio.to_thread(self.auth.is_profile_in_use):
+                        raise FleetError(PROFILE_BUSY, 409)
                     raise FleetError(
                         "Resolve all Colab leases before forgetting login", 409
                     )
-                await self.auth.forget()
-                s = Snapshot()
+                # Keep both filesystem deletion and the state reset inside the transaction on cancellation.
+                deletion = asyncio.create_task(self._forget())
+                cancelled = False
+                while not deletion.done():
+                    try:
+                        await asyncio.shield(deletion)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                deletion.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+                return self.state()
             elif action in ("refresh_status", "acquire", "exec", "release"):
+                if s.auth_state == "logging_in":
+                    raise FleetError(
+                        "Close the Colab browser window and finish or cancel login first",
+                        409,
+                    )
                 if not s.subject:
+                    if await asyncio.to_thread(self.auth.is_profile_in_use):
+                        raise FleetError(PROFILE_BUSY, 409)
                     raise FleetError(
                         "Finish binding your Google account in Fleet first", 401
                     )
-                if self.auth.visible is not None:
-                    raise FleetError("Finish or cancel Colab login first", 409)
-                async with self.auth.page(s.user):
+                async with self.auth.page(s.user, PROFILE_BUSY):
+                    if (
+                        not s.browser_executable
+                        or not s.browser_target
+                        or s.launcher is not None
+                    ):
+                        s.browser_executable = self.auth.browser_exe
+                        s.browser_target = self.auth.browser_target
+                        s.launcher = None
+                        self.auth.launcher = None
+                        self.save(s)
                     if action == "refresh_status":
                         await self.refresh(s, False)
                     elif action == "acquire":

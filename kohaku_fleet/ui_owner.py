@@ -482,8 +482,8 @@ class PackageUI(UIOwnerMixin):
 
     async def aclose(self) -> None:
         scope = _scope(None)
-        if not scope.multi_user and manager(scope).auth.visible is not None:
-            await manager(scope).action("cancel_login", {}, False)
+        if not scope.multi_user:
+            await manager(scope).aclose()
 
     async def _colab_call(self, scope: Scope, action: str, args: dict) -> dict:
         try:
