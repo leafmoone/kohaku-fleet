@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Timer
 
 import paramiko
+from paramiko.auth_strategy import AuthResult, AuthStrategy
 
 from .models import (
     Fleet,
@@ -805,13 +806,13 @@ def _password_answers(password: str, prompts: list[tuple[str, bool]]) -> list[st
     return [password for _ in prompts]
 
 
-class _PasswordAuth(paramiko.AuthStrategy):
+class _PasswordAuth(AuthStrategy):
     def __init__(self, user: str, password: str) -> None:
-        super().__init__(ssh_config=None)
+        super().__init__(ssh_config=paramiko.SSHConfig())
         self._user = user
         self._password = password
 
-    def authenticate(self, transport: paramiko.Transport) -> None:
+    def authenticate(self, transport: paramiko.Transport) -> AuthResult:
         password = self._password
         self._password = ""
         deadline = time.monotonic() + _AUTH_TIMEOUT
@@ -838,7 +839,7 @@ class _PasswordAuth(paramiko.AuthStrategy):
             if "keyboard-interactive" not in methods:
                 raise
         if transport.is_authenticated():
-            return
+            return AuthResult(strategy=self)
         if "keyboard-interactive" in methods:
             _auth_budget(transport, deadline)
             transport.auth_interactive(
@@ -849,6 +850,7 @@ class _PasswordAuth(paramiko.AuthStrategy):
             )
         if not transport.is_authenticated():
             raise paramiko.AuthenticationException("Incomplete password authentication")
+        return AuthResult(strategy=self)
 
 
 def _connect_failure(exc: Exception) -> FleetError:
@@ -879,11 +881,8 @@ def _node_host_keys(scope: Scope, node: Node) -> Mapping[str, paramiko.PKey]:
     path = known_hosts_path(scope)
     keys = paramiko.HostKeys(str(path)) if path.is_file() else paramiko.HostKeys()
     alias = fingerprint_alias(scope, node.alias)
-    return (
-        keys.lookup(alias)
-        or keys.lookup(f"[{alias}]:{node.port}")
-        or paramiko.HostKeys()
-    )
+    pinned = keys.lookup(alias) or keys.lookup(f"[{alias}]:{node.port}")
+    return dict(pinned.items()) if pinned else {}
 
 
 def trusted_node_key(scope: Scope, node: Node) -> bool:

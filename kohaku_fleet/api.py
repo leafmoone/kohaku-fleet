@@ -9,6 +9,7 @@ from kohakuterrarium.api.auth.models import User
 from kohakuterrarium.api.ext import caller_is_admin, get_auth_config, require_user
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .colab_manager import Acquire, Body, Exec, Release, colab_state, manager
 from .models import FleetError, Scope, alias_name, scope_for, secret_value
 from .ssh_manager import parse_ssh_command
 from .ui_owner import bootstrap_action, import_action, probe_action, sync_action
@@ -107,3 +108,45 @@ def bootstrap(body: _Bootstrap, scope: Caller) -> dict:
 @router.post("/sync-remote-env")
 def sync(body: _Node, scope: Caller) -> dict:
     return sync_action(scope, body.alias)
+
+
+@router.get("/colab/state")
+def colab_snapshot(scope: Caller) -> dict:
+    return colab_state(scope)
+
+
+def _colab_empty(route: str, action: str) -> None:
+    async def endpoint(scope: Caller, body: Body | None = None) -> dict:
+        return await manager(scope).action(
+            action, body.model_dump() if body else {}, False
+        )
+
+    router.add_api_route(
+        "/colab/" + route, endpoint, methods=["POST"], name="colab_" + action
+    )
+
+
+for _route, _action in (
+    ("login/open", "open_login"),
+    ("login/finish", "finish_login"),
+    ("login/cancel", "cancel_login"),
+    ("login/forget", "forget_login"),
+    ("status/refresh", "refresh_status"),
+):
+    _colab_empty(_route, _action)
+
+
+@router.post("/colab/leases/acquire")
+async def colab_acquire(body: Acquire, scope: Caller) -> dict:
+    await manager(scope).action("acquire", body.model_dump(), False)
+    return colab_state(scope)
+
+
+@router.post("/colab/leases/release")
+async def colab_release(body: Release, scope: Caller) -> dict:
+    return await manager(scope).action("release", body.model_dump(), False)
+
+
+@router.post("/colab/leases/exec")
+async def colab_exec(body: Exec, scope: Caller) -> dict:
+    return await manager(scope).action("exec", body.model_dump(), False)

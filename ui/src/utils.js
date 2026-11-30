@@ -82,6 +82,102 @@ export function parseAliasesInput(rawText) {
 }
 
 /**
+ * Normalize raw Colab state payload into predictable dashboard and lease fields.
+ */
+export function normalizeColabState(raw) {
+  const src = raw && typeof raw === "object" ? raw : {}
+  const q = src.quota && typeof src.quota === "object" ? src.quota : {}
+  const authStates = new Set(["unauthenticated", "logging_in", "authenticated", "error"])
+  const tiers = new Set(["unknown", "free", "pro", "pro_plus", "payg"])
+  const authState =
+    typeof src.auth_state === "string" && authStates.has(src.auth_state.trim())
+      ? src.auth_state.trim()
+      : "unauthenticated"
+  const tier =
+    typeof q.tier === "string" && tiers.has(q.tier.trim()) ? q.tier.trim() : "unknown"
+
+  const toFiniteOrNull = (val) => {
+    if (val === null || val === undefined || val === "") return null
+    const num = Number(val)
+    return Number.isFinite(num) && num >= 0 ? num : null
+  }
+
+  const leases = Array.isArray(src.leases)
+    ? src.leases
+        .filter((item) => item && typeof item === "object")
+        .map((item) => ({
+          lease_id: typeof item.lease_id === "string" ? item.lease_id : "",
+          alias: typeof item.alias === "string" ? item.alias : "colab",
+          requested_gpu: typeof item.requested_gpu === "string" ? item.requested_gpu : "T4",
+          actual_gpu: typeof item.actual_gpu === "string" ? item.actual_gpu : "",
+          vram_total_mb:
+            item.vram_total_mb !== null && item.vram_total_mb !== undefined
+              ? Number(item.vram_total_mb)
+              : null,
+          state: typeof item.state === "string" ? item.state : "allocating",
+          transport: typeof item.transport === "string" ? item.transport : "kernel",
+          ssh_ready: Boolean(item.ssh_ready),
+          created_at: typeof item.created_at === "string" ? item.created_at : "",
+          updated_at: typeof item.updated_at === "string" ? item.updated_at : "",
+          last_error: typeof item.last_error === "string" ? item.last_error : "",
+        }))
+    : []
+
+  return {
+    enabled: src.enabled !== false,
+    auth_state: authState,
+    account_hint: typeof src.account_hint === "string" ? src.account_hint : "",
+    last_error: typeof src.last_error === "string" ? src.last_error : "",
+    quota: {
+      tier,
+      balance_cu: toFiniteOrNull(q.balance_cu),
+      burn_rate_cu_per_hour: toFiniteOrNull(q.burn_rate_cu_per_hour),
+      active_assignments: toFiniteOrNull(q.active_assignments),
+      estimated_hours_left: toFiniteOrNull(q.estimated_hours_left),
+      source: typeof q.source === "string" && q.source ? q.source : "none",
+      observed_at: typeof q.observed_at === "string" ? q.observed_at : "",
+      stale: Boolean(q.stale),
+    },
+    leases,
+  }
+}
+
+/**
+ * Format Colab compute units, burn rate, and remaining runtime estimate concisely.
+ */
+export function formatColabComputeUnits(value, unitSuffix) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+    return "--"
+  }
+  const num = Number(value)
+  return unitSuffix ? `${num.toFixed(2)} ${unitSuffix}` : num.toFixed(2)
+}
+
+/**
+ * Format estimated hours remaining (e.g. 17.5 h) or "--" when idle/unknown.
+ */
+export function formatColabHoursLeft(hoursValue, unitSuffix) {
+  if (hoursValue === null || hoursValue === undefined || !Number.isFinite(Number(hoursValue))) {
+    return "--"
+  }
+  const num = Number(hoursValue)
+  if (num < 0) return "--"
+  return unitSuffix ? `${num.toFixed(1)} ${unitSuffix}` : num.toFixed(1)
+}
+
+/**
+ * Map a Colab lease state string to a semantic badge tone ("ok" | "warn" | "danger" | "info" | "muted").
+ */
+export function resolveColabLeaseTone(rawState) {
+  const s = typeof rawState === "string" ? rawState.trim().toLowerCase() : ""
+  if (s === "ready" || s === "kernel_ready") return "ok"
+  if (s === "allocating" || s === "verifying") return "info"
+  if (s === "release_pending") return "warn"
+  if (s === "failed") return "danger"
+  return "muted"
+}
+
+/**
  * Normalize backend PackageUI state into a predictable structure.
  */
 export function normalizeFleetState(raw) {
@@ -92,6 +188,7 @@ export function normalizeFleetState(raw) {
   const sshPubkeys = Array.isArray(src.ssh_pubkeys) ? src.ssh_pubkeys : []
 
   return {
+    colab: normalizeColabState(src.colab),
     storage_backend: src.storage_backend === "keychain" ? "keychain" : "file",
     pin_prompt_per_session: src.pin_prompt_per_session !== false,
     ssh_pubkeys: sshPubkeys,
@@ -172,7 +269,7 @@ export function formatCompactFleetDockBadge(overview) {
 }
 
 /**
- * Build the compact statusbar headline, e.g. "Fleet · gpu-daily-1 +1 · 3 Keys" or "Fleet · Idle".
+ * Build the compact statusbar headline, e.g. "Fleet - gpu-daily-1 +1 - 3 Keys" or "Fleet - Idle".
  */
 export function formatDockHeadline(overview, idleLabel, keysUnit) {
   if (!overview || typeof overview !== "object") return `Fleet · ${idleLabel}`

@@ -37,7 +37,8 @@ def remote_command(node: Node, command: list[str], no_cd: bool, forward: bool) -
 def _copy_input(source: BinaryIO, target: BinaryIO) -> None:
     try:
         with target:
-            while chunk := source.read1(65536):
+            read_chunk = getattr(source, "read1", source.read)
+            while chunk := read_chunk(65536):
                 target.write(chunk)
                 target.flush()
     except BrokenPipeError:

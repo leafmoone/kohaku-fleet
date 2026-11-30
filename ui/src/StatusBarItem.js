@@ -137,11 +137,19 @@ function createQuickPopoverState(store) {
   )
 
   const sortedNodes = computed(() => sortNodesForDisplay(store.state.nodes))
+  const colab = computed(() => store.state.colab || {})
+  const liveColabLeases = computed(() =>
+    Array.isArray(colab.value.leases)
+      ? colab.value.leases.filter((l) => l && l.state !== "released")
+      : [],
+  )
   const headline = computed(() =>
     formatDockHeadline(store.state.overview, tr("dock.idle", {}), tr("dock.keysUnit", {})),
   )
   const dockBadgeText = computed(() => formatCompactFleetDockBadge(store.state.overview))
-  const pillTone = computed(() => (store.state.overview.active_node_count > 0 ? "ok" : "muted"))
+  const pillTone = computed(() =>
+    store.state.overview.active_node_count > 0 || liveColabLeases.value.length > 0 ? "ok" : "muted",
+  )
 
   function updateAnchor() {
     if (!pillEl.value || typeof window === "undefined" || typeof pillEl.value.getBoundingClientRect !== "function") {
@@ -277,9 +285,13 @@ function createQuickPopoverState(store) {
     if (isDockCompact) {
       if (dockBadgeText.value) {
         children.push(h("span", { class: "kfl-dock-count" }, dockBadgeText.value))
+      } else if (liveColabLeases.value.length > 0) {
+        children.push(h("span", { class: "kfl-dock-count" }, `${liveColabLeases.value.length}C`))
       }
     } else {
-      children.push(h("span", { class: "kfl-status-label" }, headline.value))
+      const colabSuffix =
+        liveColabLeases.value.length > 0 ? ` · ${liveColabLeases.value.length} Colab` : ""
+      children.push(h("span", { class: "kfl-status-label" }, `${headline.value}${colabSuffix}`))
     }
 
     return h(

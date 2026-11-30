@@ -6,7 +6,7 @@
 import { reactive } from "vue"
 import { openTab } from "@kohakuterrarium/ui-sdk"
 
-import { extractApiError, normalizeFleetState } from "./utils.js"
+import { extractApiError, normalizeColabState, normalizeFleetState } from "./utils.js"
 
 let sharedStore = null
 
@@ -16,6 +16,7 @@ let sharedStore = null
 export function createFleetStore(kt) {
   const initial = normalizeFleetState(null)
   const state = reactive({
+    colab: initial.colab,
     storage_backend: initial.storage_backend,
     pin_prompt_per_session: initial.pin_prompt_per_session,
     ssh_pubkeys: initial.ssh_pubkeys,
@@ -38,13 +39,26 @@ export function createFleetStore(kt) {
 
   function applyState(rawState) {
     if (!rawState || typeof rawState !== "object") return
-    const next = normalizeFleetState(rawState)
-    state.storage_backend = next.storage_backend
-    state.pin_prompt_per_session = next.pin_prompt_per_session
-    state.ssh_pubkeys = next.ssh_pubkeys
-    state.credentials = next.credentials
-    state.nodes = next.nodes
-    state.overview = next.overview
+    const looksLikeFullFleet =
+      Object.prototype.hasOwnProperty.call(rawState, "nodes") ||
+      Object.prototype.hasOwnProperty.call(rawState, "credentials") ||
+      Object.prototype.hasOwnProperty.call(rawState, "overview")
+    if (looksLikeFullFleet) {
+      const next = normalizeFleetState(rawState)
+      state.colab = Object.prototype.hasOwnProperty.call(rawState, "colab")
+        ? next.colab
+        : state.colab
+      state.storage_backend = next.storage_backend
+      state.pin_prompt_per_session = next.pin_prompt_per_session
+      state.ssh_pubkeys = next.ssh_pubkeys
+      state.credentials = next.credentials
+      state.nodes = next.nodes
+      state.overview = next.overview
+      return
+    }
+    if (Object.prototype.hasOwnProperty.call(rawState, "auth_state")) {
+      state.colab = normalizeColabState(rawState)
+    }
   }
 
   function attachOwner(owner) {
@@ -80,28 +94,52 @@ export function createFleetStore(kt) {
 
   async function apiPost(path, body) {
     state.error = ""
+    let data = null
     if (kt && kt.api && typeof kt.api.post === "function") {
       const resp = await kt.api.post(path, body)
-      const data = resp && resp.data !== undefined ? resp.data : resp
-      if (data && typeof data === "object" && data.state && typeof data.state === "object") {
-        applyState(data.state)
+      data = resp && resp.data !== undefined ? resp.data : resp
+    } else {
+      const resp = await fetch(`${apiBase()}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        credentials: "same-origin",
+      })
+      if (!resp.ok) {
+        let errDetail = ""
+        try {
+          const parsedErr = await resp.json()
+          errDetail = (parsedErr && (parsedErr.detail || parsedErr.message)) || ""
+        } catch (_jsonErr) {
+          errDetail = ""
+        }
+        throw new Error(errDetail || `HTTP ${resp.status}`)
       }
-      return data
+      data = await resp.json()
     }
-    const resp = await fetch(`${apiBase()}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      credentials: "same-origin",
-    })
-    if (!resp.ok) {
-      throw new Error((await resp.text()) || `HTTP ${resp.status}`)
-    }
-    const data = await resp.json()
-    if (data && typeof data === "object" && data.state && typeof data.state === "object") {
-      applyState(data.state)
+    if (data && typeof data === "object") {
+      if (data.state && typeof data.state === "object") {
+        applyState(data.state)
+      } else if (path.startsWith("/colab/") && path !== "/colab/leases/exec" && data.auth_state) {
+        state.colab = normalizeColabState(data)
+      }
     }
     return data
+  }
+
+  async function callColabAction(ownerAction, restPath, payload) {
+    if (ownerBridge && typeof ownerBridge.call === "function") {
+      return callOwner(ownerAction, payload || {})
+    }
+    state.busy = true
+    try {
+      return await apiPost(restPath, payload || {})
+    } catch (err) {
+      state.error = extractApiError(err, ownerAction)
+      throw err
+    } finally {
+      state.busy = false
+    }
   }
 
   function openStudio() {
@@ -148,6 +186,14 @@ export function createFleetStore(kt) {
     probeNode: (alias) => apiPost("/probe-node", { alias }),
     bootstrapNode: (payload) => apiPost("/bootstrap-node", payload),
     syncRemoteEnv: (alias) => apiPost("/sync-remote-env", { alias }),
+    colabOpenLogin: () => callColabAction("colab_open_login", "/colab/login/open", {}),
+    colabFinishLogin: () => callColabAction("colab_finish_login", "/colab/login/finish", {}),
+    colabCancelLogin: () => callColabAction("colab_cancel_login", "/colab/login/cancel", {}),
+    colabForgetLogin: () => callColabAction("colab_forget_login", "/colab/login/forget", {}),
+    colabRefreshStatus: () => callColabAction("colab_refresh_status", "/colab/status/refresh", {}),
+    colabAcquire: (payload) => callColabAction("colab_acquire", "/colab/leases/acquire", payload),
+    colabRelease: (payload) => callColabAction("colab_release", "/colab/leases/release", payload),
+    colabExec: (payload) => apiPost("/colab/leases/exec", payload),
     openStudio,
     openSettings,
     dispose,

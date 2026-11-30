@@ -64,7 +64,9 @@ def _clean_path(path: str | Path) -> str:
 def install_wrappers(directory: Path) -> None:
     executable = Path(_clean_path(sys.executable)).as_posix()
     package = Path(_clean_path(Path(__file__).resolve().parent.parent)).as_posix()
-    runtime = Path(_clean_path(Path(kohakuterrarium.__file__).resolve().parent.parent)).as_posix()
+    runtime = Path(
+        _clean_path(Path(kohakuterrarium.__file__).resolve().parent.parent)
+    ).as_posix()
     sep = os.pathsep
     search = sep.join((package, runtime))
     posix = (
@@ -92,8 +94,10 @@ def install_wrappers(directory: Path) -> None:
 
 def _windows_askpass(path: Path) -> None:
     # A remote prompt must reach Python as argv, without cmd.exe interpreting it.
+    from importlib import import_module
+
     try:
-        from distlib.scripts import ScriptMaker
+        ScriptMaker = import_module("distlib.scripts").ScriptMaker
     except ImportError:
         try:
             from pip._vendor.distlib.scripts import ScriptMaker

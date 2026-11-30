@@ -11,6 +11,7 @@ from kohakuterrarium.modules.ui_owner import (
 )
 
 from . import ssh_manager as ssh
+from .colab_manager import colab_state, manager
 from .models import (
     Credential,
     Fleet,
@@ -19,6 +20,7 @@ from .models import (
     Scope,
     alias_name,
     credential_record,
+    env_name,
     flag,
     node_record,
     now,
@@ -84,6 +86,7 @@ def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
     for credential in creds:
         credential["label"] = redact(credential["label"], secrets)
     return {
+        "colab": colab_state(scope),
         "storage_backend": vault.backend,
         "pin_prompt_per_session": fleet.pin_prompt_per_session,
         "ssh_pubkeys": ssh.list_ssh_pubkeys(scope) if scope.may_use_ssh else [],
@@ -141,8 +144,6 @@ def _credential_action(
     scope: Scope, fleet: Fleet, vault: Vault, action: str, payload: dict
 ) -> Fleet:
     if action == "upsert_credential":
-        from .models import env_name
-
         name = env_name(payload.get("env_name"))
         old = next(
             (entry for entry in fleet.credentials if entry.env_name == name),
@@ -162,7 +163,7 @@ def _credential_action(
             if value:
                 vault.set(name, value)
     elif action == "toggle_credential":
-        old = fleet.credential(payload.get("env_name"))
+        old = fleet.credential(env_name(payload.get("env_name")))
         credential = credential_record(
             asdict(old)
             | {
@@ -176,7 +177,7 @@ def _credential_action(
             fleet, credentials=_update_record(fleet.credentials, credential, "env_name")
         )
     else:
-        old = fleet.credential(payload.get("env_name"))
+        old = fleet.credential(env_name(payload.get("env_name")))
         vault.set(old.env_name, "")
         updated = replace(
             fleet,
@@ -226,6 +227,8 @@ def _node_action(
             fields = {key: payload[key] for key in allowed if key in payload}
         raw = payload.get("raw_ssh_cmd")
         if action == "quick_swap_node" or (action == "upsert_node" and raw):
+            if not isinstance(raw, str):
+                raise FleetError("Expected an SSH command")
             parsed = ssh.parse_ssh_command(raw)
             if not parsed["identity_file"]:
                 parsed["identity_file"] = fields.get(
@@ -460,6 +463,7 @@ class PackageUI(UIOwnerMixin):
         scope = _scope(context)
         if scope.multi_user and scope.user_id is None:
             return {
+                "colab": colab_state(scope),
                 "storage_backend": "file",
                 "pin_prompt_per_session": True,
                 "ssh_pubkeys": [],
@@ -476,10 +480,28 @@ class PackageUI(UIOwnerMixin):
         with LOCK:
             return state_for(scope, load_fleet(scope), Vault(scope))
 
-    def ui_call(
-        self, action: str, args: dict, context: UICallContext | None = None
-    ) -> dict:
+    async def aclose(self) -> None:
+        scope = _scope(None)
+        if not scope.multi_user and manager(scope).auth.visible is not None:
+            await manager(scope).action("cancel_login", {}, False)
+
+    async def _colab_call(self, scope: Scope, action: str, args: dict) -> dict:
+        try:
+            result = await manager(scope).action(action, args, False)
+        except FleetError as exc:
+            error = OwnerForbiddenError if exc.status == 403 else OwnerArgumentError
+            raise error(str(exc)) from None
+        with LOCK:
+            state = state_for(scope, load_fleet(scope), Vault(scope))
+        self.ui_emit(
+            "state", state, user_id=scope.user_id if scope.multi_user else None
+        )
+        return result if action == "exec" else state
+
+    def ui_call(self, action: str, args: dict, context: UICallContext | None = None):
         scope = _scope(context)
+        if action.startswith("colab_"):
+            return self._colab_call(scope, action.removeprefix("colab_"), args)
         try:
             state = apply_action(scope, action, args)
         except FleetError as exc:
