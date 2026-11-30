@@ -9,6 +9,7 @@ import { notify, useLocale, useOwner } from "@kohakuterrarium/ui-sdk"
 import { translateFleetText } from "./i18n.js"
 import {
   extractApiError,
+  formatCompactFleetDockBadge,
   formatDockHeadline,
   resolveNodeStatusTone,
   sortNodesForDisplay,
@@ -139,6 +140,7 @@ function createQuickPopoverState(store) {
   const headline = computed(() =>
     formatDockHeadline(store.state.overview, tr("dock.idle", {}), tr("dock.keysUnit", {})),
   )
+  const dockBadgeText = computed(() => formatCompactFleetDockBadge(store.state.overview))
   const pillTone = computed(() => (store.state.overview.active_node_count > 0 ? "ok" : "muted"))
 
   function updateAnchor() {
@@ -266,22 +268,38 @@ function createQuickPopoverState(store) {
   }
 
   function renderPill(extraClass) {
+    const isDockCompact = typeof extraClass === "string" && extraClass.includes("kfl-status-pill--dock")
+    const fullTitle = `${tr("status.title", {})} · ${headline.value}`
+    const children = [
+      h("span", { class: ["kfl-dot", `kfl-dot--${pillTone.value}`] }),
+      iconServer(),
+    ]
+    if (isDockCompact) {
+      if (dockBadgeText.value) {
+        children.push(h("span", { class: "kfl-dock-count" }, dockBadgeText.value))
+      }
+    } else {
+      children.push(h("span", { class: "kfl-status-label" }, headline.value))
+    }
+
     return h(
       "button",
       {
         ref: pillEl,
         type: "button",
-        class: ["kfl-status-pill", `kfl-status-pill--${pillTone.value}`, extraClass],
-        title: tr("status.title", {}),
+        class: [
+          "kfl-status-pill",
+          `kfl-status-pill--${pillTone.value}`,
+          isDockCompact ? "kfl-status-pill--compact" : "",
+          extraClass,
+        ],
+        title: isDockCompact ? fullTitle : tr("status.title", {}),
+        "aria-label": isDockCompact ? fullTitle : tr("status.title", {}),
         "aria-expanded": open.value ? "true" : "false",
         "data-testid": "kfl-status-pill",
         onClick: togglePopover,
       },
-      [
-        h("span", { class: ["kfl-dot", `kfl-dot--${pillTone.value}`] }),
-        iconServer(),
-        h("span", { class: "kfl-status-label" }, headline.value),
-      ],
+      children,
     )
   }
 
@@ -298,7 +316,10 @@ function createQuickPopoverState(store) {
         },
         [
           h("header", { class: "kfl-popover-head" }, [
-            h("span", { class: "kfl-popover-title" }, tr("dock.popoverTitle", {})),
+            h("div", { class: "kfl-popover-title-wrap" }, [
+              h("span", { class: "kfl-popover-title" }, tr("dock.popoverTitle", {})),
+              h("span", { class: "kfl-popover-subline" }, headline.value),
+            ]),
             h(
               "span",
               { class: "kfl-badge kfl-badge--info" },

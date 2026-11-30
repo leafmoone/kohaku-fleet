@@ -161,7 +161,18 @@ export function resolveNodeStatusTone(lastStatus) {
 }
 
 /**
- * Build the compact v2-dock pill headline, e.g. "Fleet / gpu-daily-1 +1 / 3 Keys" or "Fleet / Idle".
+ * Format compact dock ratio for v2-dock ("active/total"), or empty string when no nodes exist.
+ */
+export function formatCompactFleetDockBadge(overview) {
+  if (!overview || typeof overview !== "object") return ""
+  const total = Number(overview.total_node_count ?? overview.node_count) || 0
+  if (total <= 0) return ""
+  const active = Number(overview.active_node_count) || 0
+  return `${active}/${total}`
+}
+
+/**
+ * Build the compact statusbar headline, e.g. "Fleet · gpu-daily-1 +1 · 3 Keys" or "Fleet · Idle".
  */
 export function formatDockHeadline(overview, idleLabel, keysUnit) {
   if (!overview || typeof overview !== "object") return `Fleet · ${idleLabel}`

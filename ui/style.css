@@ -100,9 +100,22 @@
 }
 
 .kfl-status-pill--dock {
-  height: 1.65rem;
-  padding: 0 0.58rem;
+  height: 1.75rem;
+  padding: 0 0.48rem;
+  gap: 0.28rem;
   border-color: var(--v2-line-strong, var(--color-border, rgba(128, 128, 128, 0.24)));
+}
+
+.kfl-status-pill--compact {
+  min-width: 1.75rem;
+  justify-content: center;
+}
+
+.kfl-dock-count {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .kfl-status-pill:hover {
@@ -154,9 +167,24 @@
   border-bottom: 1px solid var(--kfl-border);
 }
 
+.kfl-popover-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
 .kfl-popover-title {
   font-size: 0.8rem;
   font-weight: 650;
+}
+
+.kfl-popover-subline {
+  font-size: 0.7rem;
+  color: var(--kfl-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .kfl-popover-empty {
