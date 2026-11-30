@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
@@ -29,6 +29,7 @@ from .vault import (
     redact,
 )
 
+EMPTY_LEASE_GRACE = timedelta(seconds=15)
 GPU = Literal["T4", "L4", "A100"]
 LEASE_ID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 ALIAS = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")]
@@ -99,6 +100,19 @@ class Lease(Body):
     @property
     def live(self) -> bool:
         return self.state != "released" and not self.rejected
+
+    def reconciliation_delay(self) -> float:
+        try:
+            age = datetime.now(UTC) - datetime.fromisoformat(self.updated_at)
+        except (TypeError, ValueError):
+            # An old snapshot without a usable offset cannot establish elapsed time.
+            return EMPTY_LEASE_GRACE.total_seconds()
+        return max(0.0, (EMPTY_LEASE_GRACE - max(age, timedelta(0))).total_seconds())
+
+    def mark_released(self) -> None:
+        self.state = "released"
+        self.last_error = ""
+        self.updated_at = now()
 
     def params(self) -> dict:
         return {
@@ -245,24 +259,31 @@ class ColabManager:
         for lease in s.leases:
             if not lease.live:
                 continue
-            found = await self.reconcile(lease)
+            close_empty = (
+                lease.state in ("failed", "release_pending")
+                and lease.reconciliation_delay() == 0
+            )
+            found = await self.reconcile(lease, close_empty=close_empty)
             if found and lease.state in ("allocating", "verifying", "failed"):
                 await self.verify(s, lease)
             self.save(s)
 
-    async def reconcile(self, lease: Lease) -> bool:
+    async def reconcile(self, lease: Lease, *, close_empty: bool) -> bool:
         lookup = await self.auth.call("lookup", lease.params())
-        endpoint = lookup.get("endpoint")
+        if "endpoint" not in lookup or type(lookup.get("unexpected")) is not bool:
+            raise FleetError("Incomplete Colab assignment lookup; lease retained", 502)
+        endpoint = lookup["endpoint"]
         if endpoint is None:
             if lookup.get("listed") is not False:
                 raise FleetError(
                     "Colab inventory and notebook assignment disagree; lease retained",
                     409,
                 )
-            if lease.endpoint:
-                lease.state = "released"
-                lease.last_error = ""
-                lease.updated_at = now()
+            if lease.endpoint is None and lookup["unexpected"]:
+                lease.last_error = "Colab lists a new runtime not linked to this notebook. Check your Colab sessions, then refresh; no runtime was released."
+                raise FleetError(lease.last_error, 409)
+            if lease.endpoint is not None or close_empty:
+                lease.mark_released()
             return False
         if (
             not isinstance(endpoint, str)
@@ -333,7 +354,7 @@ class ColabManager:
                     "An unresolved Colab lease already exists; refresh or release it first",
                     409,
                 )
-            if await self.reconcile(lease):
+            if await self.reconcile(lease, close_empty=False):
                 if lease.state != "kernel_ready":
                     await self.verify(s, lease)
                 return lease.public()
@@ -397,7 +418,7 @@ class ColabManager:
                 raise
             for attempt in range(req.max_retries):
                 await asyncio.sleep(2**attempt)
-                if await self.reconcile(lease):
+                if await self.reconcile(lease, close_empty=False):
                     break
             else:
                 raise
@@ -408,23 +429,25 @@ class ColabManager:
         if not lease.live:
             return
         s.quota.stale = True
-        lease.state = "release_pending"
-        lease.updated_at = now()
+        if lease.state != "release_pending":
+            lease.state = "release_pending"
+            if lease.endpoint is not None:
+                lease.updated_at = now()
         self.save(s)
-        if await self.reconcile(lease):
+        delay = lease.reconciliation_delay() if lease.endpoint is None else 0.0
+        found = await self.reconcile(lease, close_empty=delay == 0)
+        if not found and delay:
+            # A just-timed-out POST may still become visible. Recheck without ever reposting it.
+            await asyncio.sleep(delay)
+            found = await self.reconcile(lease, close_empty=True)
+        if found:
             row = await self.auth.call("release", lease.params())
-            if row.get("released") is not True or await self.reconcile(lease):
+            if row.get("released") is not True or await self.reconcile(
+                lease, close_empty=False
+            ):
                 raise FleetError(
                     "Release not confirmed; runtime may still be billed", 409
                 )
-        elif lease.endpoint is None:
-            raise FleetError(
-                "No assignment yet for an uncertain allocation; refresh to reconcile, do not allocate again",
-                409,
-            )
-        lease.state = "released"
-        lease.updated_at = now()
-        lease.last_error = ""
         self.save(s)
 
     async def execute(self, s: Snapshot, req: Exec) -> dict:

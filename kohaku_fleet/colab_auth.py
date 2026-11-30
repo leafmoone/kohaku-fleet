@@ -77,8 +77,11 @@ _PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) =
  const call=async(path,query={},token=null)=>{
    const url=new URL('/tun/m/'+path,location.origin);url.search=new URLSearchParams({...query,authuser:user});
    const headers={Accept:'application/json'};if(token)headers['X-Goog-Colab-Token']=token;
-   const r=await fetch(url,{method:token?'POST':'GET',headers,...(token?{body:''}:{}),redirect:'error',cache:'no-store',credentials:'same-origin'});
+   // Colab expects a bodyless POST. An empty string would add a text/plain Content-Type.
+   const r=await fetch(url,{method:token?'POST':'GET',headers,redirect:'error',cache:'no-store',credentials:'same-origin'});
    if(!r.ok)throw {status:r.status};
+   // Unassign has no response payload we depend on; verify removal separately.
+   if(token && path.startsWith('unassign/'))return {};
    const text=(await r.text()).replace(/^\)\]}'[^\n]*\n/,'').trim();return text?JSON.parse(text):{};
  };
  try {
@@ -91,36 +94,54 @@ _PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) =
    if(!expected || !tag || !/^[\w.-]{44}$/.test(nbh)||!['T4','L4','A100'].includes(gpu))return reply(400);
    const query={nbh,variant:'GPU',accelerator:gpu};
    const owned=await call('assign',query);
-   const known=typeof owned.endpoint==='string' && /^[\w-]{1,160}$/.test(owned.endpoint);
-   if(!known && (owned.nbh!==nbh || typeof owned.token!=='string' || !owned.token)) return reply(502);
+   const validEndpoint=value=>typeof value==='string' && /^[\w-]{1,160}$/.test(value);
+   const validInventory=rows=>Array.isArray(rows) && rows.every(row=>validEndpoint(row?.endpoint));
+   const known=validEndpoint(owned.endpoint);
+   if(known && 'nbh' in owned && owned.nbh!==nbh)return reply(409);
+   if(!known && (owned.endpoint!=null || owned.nbh!==nbh || typeof owned.token!=='string' || !owned.token)) return reply(502);
+   const matchesGpu=typeof owned.acc==='string' && owned.acc.toUpperCase()===gpu &&
+                    typeof owned.variant==='string' && owned.variant.toUpperCase()==='GPU';
    if(action==='prepare'){
      if(known)return reply(409);
-     if(owned.acc!==gpu || owned.variant!=='GPU')return reply(412);
+     if(!matchesGpu)return reply(412);
      const inv=await call('assignments');
-     if(!Array.isArray(inv.assignments)||!inv.assignments.every(x=>typeof x.endpoint==='string' && /^[\w-]{1,160}$/.test(x.endpoint))) return reply(502);
+     if(!validInventory(inv.assignments))return reply(502);
      return reply(200,{excluded:inv.assignments.map(x=>x.endpoint)});
    }
    if(known && excluded.includes(owned.endpoint))return reply(409);
    if(action==='acquire'){
      if(known)return reply(200,{notSubmitted:true});
-     if(owned.acc!==gpu || owned.variant!=='GPU')return reply(412);
+     if(!matchesGpu)return reply(412);
      const inventory=await call('assignments');
-     if(!Array.isArray(inventory.assignments))return reply(502);
+     if(!validInventory(inventory.assignments))return reply(502);
      // Never POST when the inventory differs from the durable exclusion set.
      if(inventory.assignments.some(x=>!excluded.includes(x.endpoint)))return reply(200,{notSubmitted:true});
      const created=await call('assign',query,owned.token);
-     if(typeof created.endpoint!=='string'||!(/^[\w-]{1,160}$/).test(created.endpoint)||excluded.includes(created.endpoint))return reply(409);
+     if(!validEndpoint(created.endpoint)||excluded.includes(created.endpoint))return reply(409);
      return reply(200,{endpoint:created.endpoint,existing:false});
    }
    if(action==='lookup'){
      const inv=await call('assignments');
-     if(!Array.isArray(inv.assignments)||!inv.assignments.every(x=>typeof x.endpoint==='string'))return reply(502);
-     return reply(200,{endpoint:known?owned.endpoint:null,listed:!!endpoint && inv.assignments.some(x=>x.endpoint===endpoint)});
+     if(!validInventory(inv.assignments))return reply(502);
+     return reply(200,{
+       endpoint:known?owned.endpoint:null,
+       listed:!!endpoint && inv.assignments.some(x=>x.endpoint===endpoint),
+       unexpected:inv.assignments.some(x=>!excluded.includes(x.endpoint))
+     });
    }
    if(!known||owned.endpoint!==endpoint)return reply(409);
    if(action==='connection'){
-     const info=owned.runtimeProxyInfo;
-     if(!info || !info.url || !info.token)return reply(502);
+     const usable=info=>typeof info?.url==='string' && !!info.url && typeof info.token==='string' && !!info.token;
+     let info=owned.runtimeProxyInfo;
+     if(!usable(info)){
+       // The notebook lookup above must confirm ownership before consulting account-wide inventory.
+       const inv=await call('assignments');
+       if(!validInventory(inv.assignments))return reply(502);
+       const matches=inv.assignments.filter(row=>row.endpoint===endpoint);
+       if(matches.length!==1)return reply(409);
+       info=matches[0].runtimeProxyInfo;
+       if(!usable(info))return reply(502);
+     }
      return reply(200,{url:info.url,token:info.token});
    }
    if(action==='release'){
@@ -129,7 +150,8 @@ _PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) =
      if(typeof challenge.token!=='string'||!challenge.token)return reply(409);
      await call(path,{},challenge.token);
      const list=await call('assignments');
-     if(!Array.isArray(list.assignments)||list.assignments.some(x=>x.endpoint===endpoint))return reply(409);
+     if(!validInventory(list.assignments))return reply(502);
+     if(list.assignments.some(x=>x.endpoint===endpoint))return reply(409);
      return reply(200,{released:true});
    }
    return reply(400);

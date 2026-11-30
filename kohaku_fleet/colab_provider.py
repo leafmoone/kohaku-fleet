@@ -35,7 +35,7 @@ class RemoteError(FleetError):
 async def request(method: str, url: str, **kwargs) -> dict:
     try:
         async with httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=20
+            trust_env=True, follow_redirects=False, timeout=20
         ) as client:
             response = await client.request(method, url, **kwargs)
         if not response.is_success:
@@ -153,7 +153,7 @@ async def kernel_exec(
             _DirectSocket(
                 url,
                 additional_headers=headers,
-                proxy=None,
+                proxy=True,
                 logger=quiet,
                 ping_interval=None,
                 open_timeout=45,
