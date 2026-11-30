@@ -1,5 +1,5 @@
 name: kohaku-fleet
-version: 0.1.2
+version: 0.1.3
 framework: ">=2.2.0,<3.0.0"
 license: MIT
 author: leafmoone

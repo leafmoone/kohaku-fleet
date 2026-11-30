@@ -53,10 +53,18 @@ def _replace_if_needed(path: Path, data: bytes, mode: int) -> None:
         path.chmod(mode)
 
 
+def _clean_path(path: str | Path) -> str:
+    text = str(Path(path).resolve())
+    for prefix in ("\\\\?\\", "//?/", "\\\\.\\", "//./"):
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+    return text
+
+
 def install_wrappers(directory: Path) -> None:
-    executable = Path(sys.executable).resolve().as_posix()
-    package = Path(__file__).resolve().parent.parent.as_posix()
-    runtime = Path(kohakuterrarium.__file__).resolve().parent.parent.as_posix()
+    executable = Path(_clean_path(sys.executable)).as_posix()
+    package = Path(_clean_path(Path(__file__).resolve().parent.parent)).as_posix()
+    runtime = Path(_clean_path(Path(kohakuterrarium.__file__).resolve().parent.parent)).as_posix()
     sep = os.pathsep
     search = sep.join((package, runtime))
     posix = (
@@ -93,10 +101,10 @@ def _windows_askpass(path: Path) -> None:
             raise FleetError(
                 "The Windows SSH password bridge requires distlib", 500
             ) from None
-    executable = str(Path(sys.executable).resolve())
+    executable = _clean_path(sys.executable)
     roots = [
-        str(Path(__file__).resolve().parent.parent),
-        str(Path(kohakuterrarium.__file__).resolve().parent.parent),
+        _clean_path(Path(__file__).resolve().parent.parent),
+        _clean_path(Path(kohakuterrarium.__file__).resolve().parent.parent),
     ]
     request = f"import sys\nsys.path[:0] = {roots!r}\nfrom kohaku_fleet.cli_askpass import main\nraise SystemExit(main())\n"
     source = io.BytesIO()
