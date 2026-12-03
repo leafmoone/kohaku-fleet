@@ -155,7 +155,10 @@ def profile_in_use(profile: Path) -> bool:
     if locked:
         return True
     # A launcher can hand the profile to a new PID, including a background process.
-    wanted = os.path.normcase(os.path.normpath(str(profile)))
+    wanted = {
+        os.path.normcase(os.path.normpath(str(path)))
+        for path in (profile, profile.resolve())
+    }
     for proc in psutil.process_iter(["name"]):
         name = (proc.info.get("name") or "").lower()
         if not name.startswith(
@@ -182,6 +185,6 @@ def profile_in_use(profile: Path) -> bool:
                 value = args[i + 1]
             else:
                 continue
-            if os.path.normcase(os.path.normpath(value.strip('"'))) == wanted:
+            if os.path.normcase(os.path.normpath(value.strip('"'))) in wanted:
                 return True
     return False

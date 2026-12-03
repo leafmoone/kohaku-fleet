@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from copy import deepcopy
 from dataclasses import asdict, replace
+from pathlib import Path
 
 from kohakuterrarium.api.ext import UICallContext
 from kohakuterrarium.modules.ui_owner import (
@@ -11,7 +15,7 @@ from kohakuterrarium.modules.ui_owner import (
 )
 
 from . import ssh_manager as ssh
-from .colab_manager import colab_state, manager
+from .colab_manager import Snapshot, colab_state, manager
 from .models import (
     Credential,
     Fleet,
@@ -33,6 +37,7 @@ from .runtime_env import refresh_environment, refresh_vault_environment
 from .vault import (
     LOCK,
     Vault,
+    combined_secrets,
     credential_state,
     environment,
     load_fleet,
@@ -41,6 +46,8 @@ from .vault import (
 )
 
 LOG = logging.getLogger(__name__)
+_STATE_CACHE: dict[tuple[str, bool, bool, Path, Path], tuple[float, dict]] = {}
+_STATE_TTL = 2.0
 _CREDENTIAL_FIELDS = ("label", "aliases", "enabled_local", "forward_to_ssh")
 _NODE_FIELDS = (
     "host",
@@ -63,7 +70,7 @@ def _scope(context: UICallContext | None) -> Scope:
 
 
 def _masked_nodes(
-    nodes: tuple[Node, ...], values: dict[str, str], vault: Vault
+    nodes: tuple[Node, ...], values: dict[str, str], node_passwords: dict[str, str]
 ) -> list[dict]:
     return [
         {
@@ -75,13 +82,14 @@ def _masked_nodes(
             "has_saved_password": has_pw,
         }
         for node in nodes
-        for has_pw in (vault.has_node_password(node.alias),)
+        for has_pw in (bool(node_passwords.get(node.alias)),)
     ]
 
 
 def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
     values = vault.values(fleet)
-    secrets = vault.redaction_secrets(fleet)
+    node_passwords = vault.node_passwords(fleet)
+    secrets = combined_secrets(values, node_passwords)
     creds = credential_state(fleet, values)
     for credential in creds:
         credential["label"] = redact(credential["label"], secrets)
@@ -91,7 +99,7 @@ def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
         "pin_prompt_per_session": fleet.pin_prompt_per_session,
         "ssh_pubkeys": ssh.list_ssh_pubkeys(scope) if scope.may_use_ssh else [],
         "credentials": creds,
-        "nodes": _masked_nodes(fleet.nodes, secrets, vault),
+        "nodes": _masked_nodes(fleet.nodes, secrets, node_passwords),
         "overview": {
             "active_node_count": sum(node.active for node in fleet.nodes),
             "total_node_count": len(fleet.nodes),
@@ -107,6 +115,36 @@ def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
             "prompt_preview": prompt_content(fleet, secrets, not scope.multi_user),
         },
     }
+
+
+def invalidate_state_cache(scope: Scope | None) -> None:
+    with LOCK:
+        if scope is None:
+            _STATE_CACHE.clear()
+        else:
+            # A write also invalidates a different permission view of the same fleet.
+            for key in tuple(_STATE_CACHE):
+                if key[0] == scope.key and key[3] == scope.config_root:
+                    del _STATE_CACHE[key]
+
+
+def _cached_state(scope: Scope) -> dict:
+    key = (
+        scope.key,
+        scope.may_use_ssh,
+        scope.multi_user,
+        scope.config_root,
+        scope.home,
+    )
+    with LOCK:
+        entry = _STATE_CACHE.get(key)
+        if entry is None or time.monotonic() >= entry[0]:
+            state = state_for(scope, load_fleet(scope), Vault(scope))
+            entry = (time.monotonic() + _STATE_TTL, state)
+            if key not in _STATE_CACHE and len(_STATE_CACHE) >= 128:
+                del _STATE_CACHE[next(iter(_STATE_CACHE))]
+            _STATE_CACHE[key] = entry
+    return deepcopy(entry[1])
 
 
 def _update_record(entries: tuple, row: Credential | Node, name: str) -> tuple:
@@ -263,6 +301,7 @@ def apply_action(scope: Scope, action: str, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise FleetError("Expected a Fleet action object")
     with LOCK:
+        invalidate_state_cache(scope)
         fleet = load_fleet(scope)
         vault = Vault(scope)
         if action in ("upsert_credential", "toggle_credential", "delete_credential"):
@@ -299,13 +338,16 @@ def import_action(
             selected = set(selected_aliases or ())
             items = tuple(node for node in candidates if node.alias in selected)
             if items:
+                invalidate_state_cache(scope)
                 updated = replace(fleet, nodes=(*fleet.nodes, *items))
                 _scope_transition(scope, fleet, updated)
                 fleet = updated
                 imported = len(items)
         return {
             "candidates": _masked_nodes(
-                candidates, vault.redaction_secrets(fleet), vault
+                candidates,
+                vault.redaction_secrets(fleet),
+                vault.node_passwords(replace(fleet, nodes=candidates)),
             ),
             "imported": imported,
             "state": state_for(scope, fleet, vault),
@@ -343,6 +385,7 @@ def probe_action(scope: Scope, alias: str) -> dict:
             and current.port == node.port
             and current.user == node.user
         ):
+            invalidate_state_cache(scope)
             fleet = _probe_update(fleet, current, probe, values)
             save_fleet(scope, fleet)
         return {
@@ -363,7 +406,7 @@ def bootstrap_action(
         node = fleet.node(alias)
         vault = Vault(scope)
         values = vault.values(fleet)
-        initial_secrets = vault.redaction_secrets(fleet)
+        initial_secrets = combined_secrets(values, vault.node_passwords(fleet))
     result = ssh.bootstrap_node(
         scope, fleet, node, password, path, sync, environment(fleet, values, True)
     )
@@ -378,6 +421,7 @@ def bootstrap_action(
             raise FleetError(
                 "Node changed during setup; review its connection before retrying", 409
             )
+        invalidate_state_cache(scope)
         if result.key_authorized:
             current = replace(current, identity_file=result.identity)
             updated = _set_node(fleet, current)
@@ -448,40 +492,57 @@ def sync_action(scope: Scope, alias: str) -> dict:
 
 class PackageUI(UIOwnerMixin):
     def __init__(self) -> None:
-        try:
-            scope = _scope(None)
-            with LOCK:
-                fleet = load_fleet(scope) if not scope.multi_user else Fleet()
-                if scope.multi_user:
-                    refresh_environment(scope, fleet, {})
-                else:
-                    refresh_vault_environment(scope, fleet, Vault(scope))
-        except (OSError, FleetError) as exc:
-            LOG.warning("Fleet runtime startup failed (%s)", type(exc).__name__)
+        self._started = False
 
-    def ui_state(self, context: UICallContext | None = None) -> dict:
+    def _ready_scope(self, context: UICallContext | None) -> Scope:
         scope = _scope(context)
-        if scope.multi_user and scope.user_id is None:
-            return {
-                "colab": colab_state(scope),
-                "storage_backend": "file",
-                "pin_prompt_per_session": True,
-                "ssh_pubkeys": [],
-                "credentials": [],
-                "nodes": [],
-                "overview": {
-                    "active_node_count": 0,
-                    "total_node_count": 0,
-                    "primary_alias": "",
-                    "active_cred_count": 0,
-                    "prompt_preview": "",
-                },
-            }
+        # KT constructs the handler on the event loop; initialize on the first worker read instead.
         with LOCK:
-            return state_for(scope, load_fleet(scope), Vault(scope))
+            if not self._started and not (scope.multi_user and scope.user_id is None):
+                try:
+                    if scope.multi_user:
+                        refresh_environment(scope, Fleet(), {})
+                    else:
+                        refresh_vault_environment(
+                            scope, load_fleet(scope), Vault(scope)
+                        )
+                except (OSError, FleetError) as exc:
+                    LOG.warning("Fleet runtime startup failed (%s)", type(exc).__name__)
+                self._started = True
+        return scope
+
+    @staticmethod
+    def _empty_state() -> dict:
+        return {
+            "colab": Snapshot().public(False),
+            "storage_backend": "file",
+            "pin_prompt_per_session": True,
+            "ssh_pubkeys": [],
+            "credentials": [],
+            "nodes": [],
+            "overview": {
+                "active_node_count": 0,
+                "total_node_count": 0,
+                "primary_alias": "",
+                "active_cred_count": 0,
+                "prompt_preview": "",
+            },
+        }
+
+    def _read_state(self, context: UICallContext | None) -> dict:
+        scope = self._ready_scope(context)
+        if scope.multi_user and scope.user_id is None:
+            return self._empty_state()
+        return _cached_state(scope)
+
+    async def ui_state(self, context: UICallContext | None = None) -> dict:
+        if context and context.multi_user and context.user_id is None:
+            return self._empty_state()
+        return await asyncio.to_thread(self._read_state, context)
 
     async def aclose(self) -> None:
-        scope = _scope(None)
+        await asyncio.to_thread(invalidate_state_cache, None)
+        scope = await asyncio.to_thread(_scope, None)
         if not scope.multi_user:
             await manager(scope).aclose()
 
@@ -491,19 +552,21 @@ class PackageUI(UIOwnerMixin):
         except FleetError as exc:
             error = OwnerForbiddenError if exc.status == 403 else OwnerArgumentError
             raise error(str(exc)) from None
-        with LOCK:
-            state = state_for(scope, load_fleet(scope), Vault(scope))
+        await asyncio.to_thread(invalidate_state_cache, scope)
+        state = await asyncio.to_thread(_cached_state, scope)
         self.ui_emit(
             "state", state, user_id=scope.user_id if scope.multi_user else None
         )
         return result if action == "exec" else state
 
-    def ui_call(self, action: str, args: dict, context: UICallContext | None = None):
-        scope = _scope(context)
+    async def ui_call(
+        self, action: str, args: dict, context: UICallContext | None = None
+    ) -> dict:
+        scope = await asyncio.to_thread(self._ready_scope, context)
         if action.startswith("colab_"):
-            return self._colab_call(scope, action.removeprefix("colab_"), args)
+            return await self._colab_call(scope, action.removeprefix("colab_"), args)
         try:
-            state = apply_action(scope, action, args)
+            state = await asyncio.to_thread(apply_action, scope, action, args)
         except FleetError as exc:
             error = OwnerForbiddenError if exc.status == 403 else OwnerArgumentError
             raise error(str(exc)) from None

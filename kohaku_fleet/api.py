@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -9,10 +10,16 @@ from kohakuterrarium.api.auth.models import User
 from kohakuterrarium.api.ext import caller_is_admin, get_auth_config, require_user
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from .colab_manager import Acquire, Body, Exec, Release, colab_state, manager
+from .colab_manager import Acquire, Adopt, Body, Exec, Release, colab_state, manager
 from .models import FleetError, Scope, alias_name, scope_for, secret_value
 from .ssh_manager import parse_ssh_command
-from .ui_owner import bootstrap_action, import_action, probe_action, sync_action
+from .ui_owner import (
+    bootstrap_action,
+    import_action,
+    invalidate_state_cache,
+    probe_action,
+    sync_action,
+)
 
 
 class _PrivateErrors(APIRoute):
@@ -117,9 +124,11 @@ def colab_snapshot(scope: Caller) -> dict:
 
 def _colab_empty(route: str, action: str) -> None:
     async def endpoint(scope: Caller, body: Body | None = None) -> dict:
-        return await manager(scope).action(
+        result = await manager(scope).action(
             action, body.model_dump() if body else {}, False
         )
+        await asyncio.to_thread(invalidate_state_cache, scope)
+        return result
 
     router.add_api_route(
         "/colab/" + route, endpoint, methods=["POST"], name="colab_" + action
@@ -139,12 +148,22 @@ for _route, _action in (
 @router.post("/colab/leases/acquire")
 async def colab_acquire(body: Acquire, scope: Caller) -> dict:
     await manager(scope).action("acquire", body.model_dump(), False)
-    return colab_state(scope)
+    await asyncio.to_thread(invalidate_state_cache, scope)
+    return await asyncio.to_thread(colab_state, scope)
+
+
+@router.post("/colab/leases/adopt")
+async def colab_adopt(body: Adopt, scope: Caller) -> dict:
+    await manager(scope).action("adopt", body.model_dump(), False)
+    await asyncio.to_thread(invalidate_state_cache, scope)
+    return await asyncio.to_thread(colab_state, scope)
 
 
 @router.post("/colab/leases/release")
 async def colab_release(body: Release, scope: Caller) -> dict:
-    return await manager(scope).action("release", body.model_dump(), False)
+    result = await manager(scope).action("release", body.model_dump(), False)
+    await asyncio.to_thread(invalidate_state_cache, scope)
+    return result
 
 
 @router.post("/colab/leases/exec")

@@ -3,7 +3,7 @@
  * Connects PackageUI actions with REST endpoints under /api/ext/kohaku-fleet.
  */
 
-import { reactive } from "vue"
+import { reactive, watch } from "vue"
 import { openTab } from "@kohakuterrarium/ui-sdk"
 
 import { extractApiError, normalizeColabState, normalizeFleetState } from "./utils.js"
@@ -27,7 +27,9 @@ export function createFleetStore(kt) {
     error: "",
   })
 
-  let ownerBridge = null
+  const liveOwners = new Set()
+  const ownerWatchStops = new Map()
+  let disposed = false
 
   function pkgName() {
     return kt && kt.package ? String(kt.package) : "kohaku-fleet"
@@ -61,21 +63,70 @@ export function createFleetStore(kt) {
     }
   }
 
-  function attachOwner(owner) {
-    ownerBridge = owner
-    if (owner && owner.state && owner.state.value) {
-      applyState(owner.state.value)
+  function pickLiveOwner() {
+    for (const owner of liveOwners) {
+      if (owner && typeof owner.call === "function") return owner
+    }
+    return null
+  }
+
+  function unregisterOwner(owner) {
+    if (!owner) return
+    liveOwners.delete(owner)
+    const stop = ownerWatchStops.get(owner)
+    if (stop) {
+      stop()
+      ownerWatchStops.delete(owner)
     }
   }
 
+  function registerOwner(owner) {
+    if (!owner) return () => {}
+    if (!liveOwners.has(owner)) {
+      liveOwners.add(owner)
+      if (owner.state) {
+        if (owner.state.value) {
+          applyState(owner.state.value)
+        }
+        const stop = watch(
+          () => owner.state.value,
+          (next) => {
+            if (!disposed && liveOwners.has(owner) && next) {
+              applyState(next)
+            }
+          },
+          { immediate: false },
+        )
+        ownerWatchStops.set(owner, stop)
+      }
+    } else if (owner.state && owner.state.value) {
+      applyState(owner.state.value)
+    }
+    return () => unregisterOwner(owner)
+  }
+
+  function attachOwner(owner) {
+    return registerOwner(owner)
+  }
+
+  function hasOwner() {
+    return pickLiveOwner() !== null
+  }
+
   async function callOwner(actionName, payload) {
-    if (!ownerBridge || typeof ownerBridge.call !== "function") {
+    const owner = pickLiveOwner()
+    if (!owner) {
       throw new Error(`Owner bridge unavailable for action: ${actionName}`)
     }
     state.busy = true
     state.error = ""
     try {
-      const res = await ownerBridge.call(actionName, payload)
+      const res = await owner.call(actionName, payload)
+      if (disposed || !liveOwners.has(owner)) {
+        const abortErr = new Error(`Stale owner bridge result ignored for action: ${actionName}`)
+        abortErr.name = "AbortError"
+        throw abortErr
+      }
       if (res && typeof res === "object") {
         if (res.state && typeof res.state === "object") {
           applyState(res.state)
@@ -85,7 +136,9 @@ export function createFleetStore(kt) {
       }
       return res
     } catch (err) {
-      state.error = extractApiError(err, actionName)
+      if (err && err.name !== "AbortError") {
+        state.error = extractApiError(err, actionName)
+      }
       throw err
     } finally {
       state.busy = false
@@ -128,7 +181,7 @@ export function createFleetStore(kt) {
   }
 
   async function callColabAction(ownerAction, restPath, payload) {
-    if (ownerBridge && typeof ownerBridge.call === "function") {
+    if (pickLiveOwner()) {
       return callOwner(ownerAction, payload || {})
     }
     state.busy = true
@@ -159,7 +212,12 @@ export function createFleetStore(kt) {
   }
 
   function dispose() {
-    ownerBridge = null
+    disposed = true
+    for (const stop of ownerWatchStops.values()) {
+      stop()
+    }
+    ownerWatchStops.clear()
+    liveOwners.clear()
   }
 
   const instance = {
@@ -167,6 +225,9 @@ export function createFleetStore(kt) {
     apiBase,
     applyState,
     attachOwner,
+    registerOwner,
+    unregisterOwner,
+    hasOwner,
     upsertCredential: (payload) => callOwner("upsert_credential", payload),
     toggleCredential: (payload) => callOwner("toggle_credential", payload),
     deleteCredential: (envName) => callOwner("delete_credential", { env_name: envName }),
@@ -192,6 +253,7 @@ export function createFleetStore(kt) {
     colabForgetLogin: () => callColabAction("colab_forget_login", "/colab/login/forget", {}),
     colabRefreshStatus: () => callColabAction("colab_refresh_status", "/colab/status/refresh", {}),
     colabAcquire: (payload) => callColabAction("colab_acquire", "/colab/leases/acquire", payload),
+    colabAdopt: (payload) => callColabAction("colab_adopt", "/colab/leases/adopt", payload),
     colabRelease: (payload) => callColabAction("colab_release", "/colab/leases/release", payload),
     colabExec: (payload) => apiPost("/colab/leases/exec", payload),
     openStudio,
@@ -211,9 +273,18 @@ export function getFleetStore() {
 }
 
 /**
- * Dispose the singleton Fleet store on extension teardown.
+ * Dispose the singleton Fleet store safely without tearing down a newer store instance.
  */
-export function disposeFleetStore() {
+export function disposeFleetStore(targetStore) {
+  if (targetStore) {
+    if (typeof targetStore.dispose === "function") {
+      targetStore.dispose()
+    }
+    if (sharedStore === targetStore) {
+      sharedStore = null
+    }
+    return
+  }
   if (sharedStore) {
     sharedStore.dispose()
     sharedStore = null

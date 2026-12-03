@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -47,12 +48,14 @@ _HOSTS = (
     "*.googleapis.com",
     "*.gstatic.com",
 )
-Action = Literal["status", "prepare", "lookup", "acquire", "connection", "release"]
+Action = Literal[
+    "status", "prepare", "lookup", "acquire", "adopt", "connection", "release"
+]
 
 # Only fixed first-party routes, generated notebook IDs and the lease's own endpoint.
 # Google cookies and request challenges stay inside the browser. Only the leased
 # runtime's delegated Jupyter connection is consumed by the local transport.
-_PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) => {
+_PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, excluded=[], nonce}) => {
  const reply=(status,data={})=>({fleet:nonce,status,data});
  if(location.origin!=='https://colab.research.google.com')return reply(401);
  const page=new URL(location.href);
@@ -84,76 +87,89 @@ _PAGE = r"""async ({action, nbh, gpu, endpoint, expected, excluded=[], nonce}) =
    if(token && path.startsWith('unassign/'))return {};
    const text=(await r.text()).replace(/^\)\]}'[^\n]*\n/,'').trim();return text?JSON.parse(text):{};
  };
+ const validEndpoint=value=>typeof value==='string' && /^[\w-]{1,160}$/.test(value);
+ const inventory=async()=>{
+   const {assignments}=await call('assignments');
+   if(!Array.isArray(assignments)||!assignments.every(r=>validEndpoint(r?.endpoint))||
+      new Set(assignments.map(r=>r.endpoint)).size!==assignments.length)throw {status:502};
+   return assignments;
+ };
+ const label=v=>{if(v==null)return '';if(typeof v!=='string'||!/^[A-Za-z0-9 _.-]{0,48}$/.test(v))throw {status:502};return v;};
+ const summary=r=>({endpoint:r.endpoint,accelerator:label(r.accelerator??r.acc),variant:label(r.variant),shape:label(r.shape)});
+ const usable=info=>typeof info?.url==='string' && !!info.url && typeof info.token==='string' && !!info.token;
+ const unassign=async()=>{
+   const path='unassign/'+encodeURIComponent(endpoint);
+   const challenge=await call(path);
+   if(typeof challenge.token!=='string'||!challenge.token)return reply(409);
+   await call(path,{},challenge.token);
+   return (await inventory()).some(r=>r.endpoint===endpoint)?reply(409):reply(200,{released:true});
+ };
  try {
+   if(!tag)return reply(401);
    if(action==='status'){
-     const x=await call('ccu-info');const {currentBalance,consumptionRateHourly,assignmentsCount}=x;
-     if(!tag)return reply(401);
+     const [x,rows]=await Promise.all([call('ccu-info'),inventory()]);
+     const {currentBalance,consumptionRateHourly,assignmentsCount}=x;
      if(![currentBalance,consumptionRateHourly,assignmentsCount].every(n=>n==null || (typeof n==='number' && Number.isFinite(n) && n>=0)))return reply(502);
-     return reply(200,{tag,user,currentBalance,consumptionRateHourly,assignmentsCount,tier:x.subscriptionTier||x.tier||'unknown'});
+     return reply(200,{tag,user,currentBalance,consumptionRateHourly,assignmentsCount,tier:x.subscriptionTier||x.tier||'unknown',assignments:rows.map(summary)});
    }
-   if(!expected || !tag || !/^[\w.-]{44}$/.test(nbh)||!['T4','L4','A100'].includes(gpu))return reply(400);
-   const query={nbh,variant:'GPU',accelerator:gpu};
+   if(!expected)return reply(400);
+   if(action==='adopt'||adopted===true){
+     if(!validEndpoint(endpoint))return reply(400);
+     const found=(await inventory()).find(r=>r.endpoint===endpoint);
+     if(action==='lookup')return reply(200,{endpoint:found?endpoint:null,listed:!!found,unexpected:false});
+     if(!found)return reply(404);
+     if(action==='release')return await unassign();
+     if(!usable(found.runtimeProxyInfo))return reply(502);
+     if(action==='adopt')return reply(200,summary(found));
+     if(action==='connection')return reply(200,{url:found.runtimeProxyInfo.url,token:found.runtimeProxyInfo.token});
+     return reply(400);
+   }
+   if(!/^[\w.-]{44}$/.test(nbh)||!['T4','L4','A100','G4','H100'].includes(gpu))return reply(400);
+   const query={nbh,variant:'GPU',accelerator:gpu,...(high_mem===true?{shape:'hm'}:{})};
    const owned=await call('assign',query);
-   const validEndpoint=value=>typeof value==='string' && /^[\w-]{1,160}$/.test(value);
-   const validInventory=rows=>Array.isArray(rows) && rows.every(row=>validEndpoint(row?.endpoint));
    const known=validEndpoint(owned.endpoint);
    if(known && 'nbh' in owned && owned.nbh!==nbh)return reply(409);
    if(!known && (owned.endpoint!=null || owned.nbh!==nbh || typeof owned.token!=='string' || !owned.token)) return reply(502);
    const matchesGpu=typeof owned.acc==='string' && owned.acc.toUpperCase()===gpu &&
-                    typeof owned.variant==='string' && owned.variant.toUpperCase()==='GPU';
+                    typeof owned.variant==='string' && owned.variant.toUpperCase()==='GPU' &&
+                    (!high_mem || owned.shape==null || owned.shape==='hm');
    if(action==='prepare'){
      if(known)return reply(409);
      if(!matchesGpu)return reply(412);
-     const inv=await call('assignments');
-     if(!validInventory(inv.assignments))return reply(502);
-     return reply(200,{excluded:inv.assignments.map(x=>x.endpoint)});
+     return reply(200,{excluded:(await inventory()).map(x=>x.endpoint)});
    }
    if(known && excluded.includes(owned.endpoint))return reply(409);
    if(action==='acquire'){
      if(known)return reply(200,{notSubmitted:true});
      if(!matchesGpu)return reply(412);
-     const inventory=await call('assignments');
-     if(!validInventory(inventory.assignments))return reply(502);
+     const rows=await inventory();
      // Never POST when the inventory differs from the durable exclusion set.
-     if(inventory.assignments.some(x=>!excluded.includes(x.endpoint)))return reply(200,{notSubmitted:true});
+     if(rows.length!==excluded.length||rows.some(x=>!excluded.includes(x.endpoint)))return reply(200,{notSubmitted:true});
      const created=await call('assign',query,owned.token);
      if(!validEndpoint(created.endpoint)||excluded.includes(created.endpoint))return reply(409);
      return reply(200,{endpoint:created.endpoint,existing:false});
    }
    if(action==='lookup'){
-     const inv=await call('assignments');
-     if(!validInventory(inv.assignments))return reply(502);
+     const rows=await inventory();
      return reply(200,{
        endpoint:known?owned.endpoint:null,
-       listed:!!endpoint && inv.assignments.some(x=>x.endpoint===endpoint),
-       unexpected:inv.assignments.some(x=>!excluded.includes(x.endpoint))
+       listed:!!endpoint && rows.some(x=>x.endpoint===endpoint),
+       unexpected:rows.some(x=>!excluded.includes(x.endpoint))
      });
    }
    if(!known||owned.endpoint!==endpoint)return reply(409);
    if(action==='connection'){
-     const usable=info=>typeof info?.url==='string' && !!info.url && typeof info.token==='string' && !!info.token;
      let info=owned.runtimeProxyInfo;
      if(!usable(info)){
        // The notebook lookup above must confirm ownership before consulting account-wide inventory.
-       const inv=await call('assignments');
-       if(!validInventory(inv.assignments))return reply(502);
-       const matches=inv.assignments.filter(row=>row.endpoint===endpoint);
+       const matches=(await inventory()).filter(row=>row.endpoint===endpoint);
        if(matches.length!==1)return reply(409);
        info=matches[0].runtimeProxyInfo;
        if(!usable(info))return reply(502);
      }
      return reply(200,{url:info.url,token:info.token});
    }
-   if(action==='release'){
-     const path='unassign/'+encodeURIComponent(endpoint);
-     const challenge=await call(path);
-     if(typeof challenge.token!=='string'||!challenge.token)return reply(409);
-     await call(path,{},challenge.token);
-     const list=await call('assignments');
-     if(!validInventory(list.assignments))return reply(502);
-     if(list.assignments.some(x=>x.endpoint===endpoint))return reply(409);
-     return reply(200,{released:true});
-   }
+   if(action==='release')return await unassign();
    return reply(400);
  } catch(e){ return reply(Number.isInteger(e.status)?e.status:502); }
 }"""
@@ -213,12 +229,33 @@ class ColabAuth:
             raise FleetError(PROFILE_BUSY, 409) from None
         return lock
 
+    def _verify_profile_path(self, message: str) -> None:
+        root = self.scope.config_root
+        try:
+            base = root.resolve()
+            rel = self.profile.relative_to(root)
+            if not rel.parts or ".." in rel.parts:
+                raise FleetError(message, 403)
+            part = root
+            for name in rel.parts:
+                part = part / name
+                try:
+                    info = part.lstat()
+                except FileNotFoundError:
+                    break
+                # lstat also identifies Windows junctions on Python 3.11.
+                if stat.S_ISLNK(info.st_mode) or (
+                    os.name == "nt"
+                    and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+                ):
+                    raise FleetError(message, 403)
+            if self.profile.resolve() != base / rel:
+                raise FleetError(message, 403)
+        except (OSError, ValueError, RuntimeError):
+            raise FleetError(message, 403) from None
+
     def _prepare_profile(self) -> None:
-        if (
-            self.profile.is_symlink()
-            or self.profile.resolve() != self.profile.absolute()
-        ):
-            raise FleetError("Unsafe Colab browser profile", 403)
+        self._verify_profile_path("Unsafe Colab browser profile")
         ensure_private_dir(self.profile)
         if os.name == "nt":
             restrict_windows_acl(self.profile, True)
@@ -360,9 +397,14 @@ class ColabAuth:
             message = {
                 401: "Colab sign-in expired",
                 403: "Account changed or Google refused access; rebind the owning account",
+                404: "The runtime is no longer listed for the bound Colab account",
                 409: "Colab assignment identity or release could not be confirmed",
                 412: "Requested GPU is unavailable or account assignment limit reached",
                 429: "Colab capacity or request rate limit reached",
+                503: (
+                    "Colab service unavailable: regional capacity may be exhausted, or the Colab Terms of Service may need acceptance at colab.research.google.com. Retry later, try another GPU or standard memory, or adopt a runtime started in the browser."
+                ),
+                504: "Colab timed out; allocation may still have completed. Refresh to reconcile before requesting another runtime.",
             }.get(status, "Colab page did not complete the operation")
             raise FleetError(
                 message, status if type(status) is int and 400 <= status <= 599 else 502
@@ -375,16 +417,12 @@ class ColabAuth:
     async def forget(self) -> None:
         lock = self._profile_guard()
         try:
+            self._verify_profile_path("Unsafe profile cleanup path")
             if await asyncio.to_thread(self.is_profile_in_use):
                 raise FleetError(
                     "Close the Colab login browser window before forgetting login.", 409
                 )
             if self.profile.exists():
-                if (
-                    self.profile.is_symlink()
-                    or self.profile.resolve() != self.profile.absolute()
-                ):
-                    raise FleetError("Unsafe profile cleanup path", 403)
                 claim = await self._claim_for_native()
                 try:
                     await asyncio.to_thread(shutil.rmtree, self.profile)

@@ -1002,8 +1002,63 @@
   flex: 1;
 }
 
+.kfl-colab-field-retries {
+  min-width: 96px;
+}
+
+.kfl-colab-high-mem-label {
+  height: 2rem;
+  white-space: nowrap;
+}
+
 .kfl-colab-acquire-btn {
   height: 2rem;
+}
+
+.kfl-colab-adopt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.kfl-colab-adopt-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--kfl-border);
+  background: color-mix(in srgb, var(--kfl-text) 3%, transparent);
+}
+
+.kfl-colab-adopt-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.kfl-colab-endpoint {
+  font-size: 0.72rem;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kfl-colab-adopt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.kfl-colab-adopt-alias {
+  width: 140px;
 }
 
 .kfl-colab-leases-wrap {

@@ -117,9 +117,22 @@ export function normalizeColabState(raw) {
           state: typeof item.state === "string" ? item.state : "allocating",
           transport: typeof item.transport === "string" ? item.transport : "kernel",
           ssh_ready: Boolean(item.ssh_ready),
+          high_mem: Boolean(item.high_mem),
+          adopted: Boolean(item.adopted),
           created_at: typeof item.created_at === "string" ? item.created_at : "",
           updated_at: typeof item.updated_at === "string" ? item.updated_at : "",
           last_error: typeof item.last_error === "string" ? item.last_error : "",
+        }))
+    : []
+
+  const externalRuntimes = Array.isArray(src.external_runtimes)
+    ? src.external_runtimes
+        .filter((item) => item && typeof item === "object" && typeof item.endpoint === "string" && item.endpoint)
+        .map((item) => ({
+          endpoint: item.endpoint,
+          accelerator: typeof item.accelerator === "string" ? item.accelerator : "",
+          variant: typeof item.variant === "string" ? item.variant : "",
+          shape: typeof item.shape === "string" ? item.shape : "",
         }))
     : []
 
@@ -139,6 +152,7 @@ export function normalizeColabState(raw) {
       stale: Boolean(q.stale),
     },
     leases,
+    external_runtimes: externalRuntimes,
   }
 }
 

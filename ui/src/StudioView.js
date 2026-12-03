@@ -9,7 +9,7 @@
  * - Agent Prompt Preview (~50-token prompt preview with zero plaintext secrets + KV Cache pin toggle)
  */
 
-import { computed, defineComponent, h, ref, watch } from "vue"
+import { computed, defineComponent, h, onBeforeUnmount, ref } from "vue"
 import { confirm, notify, useLocale, useOwner } from "@kohakuterrarium/ui-sdk"
 
 import { translateFleetText } from "./i18n.js"
@@ -77,6 +77,7 @@ export function createStudioView(store) {
     name: "KohakuFleetStudioView",
     setup() {
       const owner = useOwner()
+      const unregisterOwner = store.registerOwner(owner)
       let locale = ref("en")
       try {
         locale = useLocale()
@@ -105,21 +106,20 @@ export function createStudioView(store) {
       const credError = ref("")
 
       const colabGpu = ref("L4")
+      const colabHighMem = ref(false)
       const colabAlias = ref("colab")
+      const colabMaxRetries = ref(2)
       const colabAcquiring = ref(false)
+      const colabAdoptAliases = ref({})
+      const colabAdoptingEndpoint = ref("")
       const colabExecCommands = ref({})
       const colabExecForward = ref({})
       const colabExecBusy = ref("")
       const colabExecResults = ref({})
 
-      watch(
-        () => owner.state.value,
-        (next) => {
-          store.attachOwner(owner)
-          if (next) store.applyState(next)
-        },
-        { immediate: true },
-      )
+      onBeforeUnmount(() => {
+        unregisterOwner()
+      })
 
       const visibleNodes = computed(() =>
         filterNodes(store.state.nodes, nodeFilter.value, nodeSearch.value),
@@ -328,14 +328,52 @@ export function createStudioView(store) {
       async function handleColabAcquire() {
         const gpu = colabGpu.value || "T4"
         const alias = (colabAlias.value || "colab").trim() || "colab"
+        const parsedRetries = Number.parseInt(String(colabMaxRetries.value), 10)
+        const maxRetries = Number.isFinite(parsedRetries)
+          ? Math.max(0, Math.min(5, parsedRetries))
+          : 2
+        const highMem = Boolean(colabHighMem.value)
         colabAcquiring.value = true
         try {
-          await store.colabAcquire({ gpu, alias, max_retries: 2 })
+          await store.colabAcquire({
+            gpu,
+            high_mem: highMem,
+            alias,
+            max_retries: maxRetries,
+          })
           notify(tr("colab.toastAcquired", { alias }), "success")
         } catch (err) {
           notify(extractApiError(err, "Colab GPU allocation failed"), "error")
         } finally {
           colabAcquiring.value = false
+        }
+      }
+
+      async function handleColabAdopt(runtime) {
+        if (!runtime || !runtime.endpoint) return
+        const rawAlias = colabAdoptAliases.value[runtime.endpoint]
+        const alias = (rawAlias !== undefined ? String(rawAlias) : "colab-web").trim() || "colab-web"
+        colabAdoptingEndpoint.value = runtime.endpoint
+        try {
+          await store.colabAdopt({
+            endpoint: runtime.endpoint,
+            alias,
+          })
+          notify(tr("colab.toastAdopted", { alias }), "success")
+        } catch (err) {
+          notify(extractApiError(err, "Adopt Colab runtime failed"), "error")
+        } finally {
+          colabAdoptingEndpoint.value = ""
+        }
+      }
+
+      async function handleColabDetach(lease) {
+        if (!lease || !lease.lease_id) return
+        try {
+          await store.colabRelease({ lease_id: lease.lease_id, detach_only: true })
+          notify(tr("colab.toastDetached", { alias: lease.alias || "colab" }), "success")
+        } catch (err) {
+          notify(extractApiError(err, "Detach failed"), "error")
         }
       }
 
@@ -776,6 +814,9 @@ export function createStudioView(store) {
         const colab = store.state.colab || {}
         const quota = colab.quota || {}
         const leases = Array.isArray(colab.leases) ? colab.leases : []
+        const externalRuntimes = Array.isArray(colab.external_runtimes)
+          ? colab.external_runtimes
+          : []
         const authState = colab.auth_state || "unauthenticated"
         const tierMap = {
           unknown: tr("colab.tierUnknown", {}),
@@ -984,6 +1025,8 @@ export function createStudioView(store) {
                     h("option", { value: "T4" }, tr("colab.gpuT4", {})),
                     h("option", { value: "L4" }, tr("colab.gpuL4", {})),
                     h("option", { value: "A100" }, tr("colab.gpuA100", {})),
+                    h("option", { value: "G4" }, tr("colab.gpuG4", {})),
+                    h("option", { value: "H100" }, tr("colab.gpuH100", {})),
                   ],
                 ),
               ]),
@@ -1000,6 +1043,37 @@ export function createStudioView(store) {
                     colabAlias.value = ev.target.value
                   },
                 }),
+              ]),
+              h("label", { class: "kfl-field kfl-colab-field-retries" }, [
+                h("span", { class: "kfl-label" }, tr("colab.retriesLabel", {})),
+                h(
+                  "select",
+                  {
+                    class: "kfl-select",
+                    value: String(colabMaxRetries.value),
+                    disabled: store.state.busy || colabAcquiring.value || !colab.enabled,
+                    "data-testid": "kfl-colab-retries",
+                    onChange: (ev) => {
+                      const parsed = Number.parseInt(String(ev.target.value), 10)
+                      colabMaxRetries.value = Number.isFinite(parsed)
+                        ? Math.max(0, Math.min(5, parsed))
+                        : 2
+                    },
+                  },
+                  [0, 1, 2, 3, 4, 5].map((n) => h("option", { value: String(n) }, String(n))),
+                ),
+              ]),
+              h("label", { class: "kfl-checkbox-label kfl-colab-high-mem-label" }, [
+                h("input", {
+                  type: "checkbox",
+                  checked: Boolean(colabHighMem.value),
+                  disabled: store.state.busy || colabAcquiring.value || !colab.enabled,
+                  "data-testid": "kfl-colab-high-mem",
+                  onChange: (ev) => {
+                    colabHighMem.value = Boolean(ev.target.checked)
+                  },
+                }),
+                h("span", null, tr("colab.highMemLabel", {})),
               ]),
               h(
                 "button",
@@ -1018,6 +1092,82 @@ export function createStudioView(store) {
               ),
             ]),
           ]),
+
+          authState === "authenticated" && externalRuntimes.length > 0
+            ? h("section", { class: "kfl-colab-acquire-card", "data-testid": "kfl-colab-adopt-card" }, [
+                h("h3", { class: "kfl-section-title" }, tr("colab.adoptTitle", {})),
+                h(
+                  "div",
+                  { class: "kfl-colab-adopt-list" },
+                  externalRuntimes.map((runtime) => {
+                    const hwLabel = runtime.accelerator || runtime.variant || "CPU"
+                    const isHighRam = String(runtime.shape || "").toLowerCase() === "hm"
+                    const shortEndpoint =
+                      runtime.endpoint.length > 32
+                        ? `${runtime.endpoint.slice(0, 29)}...`
+                        : runtime.endpoint
+                    const adoptAlias =
+                      colabAdoptAliases.value[runtime.endpoint] !== undefined
+                        ? colabAdoptAliases.value[runtime.endpoint]
+                        : "colab-web"
+                    const isAdopting = colabAdoptingEndpoint.value === runtime.endpoint
+                    return h(
+                      "div",
+                      {
+                        key: runtime.endpoint,
+                        class: "kfl-colab-adopt-row",
+                        "data-testid": `kfl-colab-external-${runtime.endpoint}`,
+                      },
+                      [
+                        h("div", { class: "kfl-colab-adopt-info" }, [
+                          h("span", { class: "kfl-badge kfl-badge--ok" }, hwLabel),
+                          isHighRam
+                            ? h("span", { class: "kfl-badge kfl-badge--info" }, tr("colab.highMemBadge", {}))
+                            : runtime.shape
+                              ? h("span", { class: "kfl-badge kfl-badge--muted" }, runtime.shape)
+                              : null,
+                          h(
+                            "span",
+                            {
+                              class: "kfl-mono kfl-muted kfl-colab-endpoint",
+                              title: runtime.endpoint,
+                            },
+                            shortEndpoint,
+                          ),
+                        ]),
+                        h("div", { class: "kfl-colab-adopt-actions" }, [
+                          h("input", {
+                            type: "text",
+                            class: "kfl-input kfl-input--sm kfl-mono kfl-colab-adopt-alias",
+                            value: adoptAlias,
+                            placeholder: tr("colab.adoptAliasPlaceholder", {}),
+                            disabled: store.state.busy || isAdopting || !colab.enabled,
+                            "data-testid": `kfl-colab-adopt-alias-${runtime.endpoint}`,
+                            onInput: (ev) => {
+                              colabAdoptAliases.value = {
+                                ...colabAdoptAliases.value,
+                                [runtime.endpoint]: ev.target.value,
+                              }
+                            },
+                          }),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              class: "kfl-btn kfl-btn--sm kfl-btn--primary",
+                              disabled: store.state.busy || isAdopting || !colab.enabled,
+                              "data-testid": `kfl-colab-adopt-${runtime.endpoint}`,
+                              onClick: () => handleColabAdopt(runtime),
+                            },
+                            isAdopting ? tr("colab.adoptingBtn", {}) : tr("colab.adoptBtn", {}),
+                          ),
+                        ]),
+                      ],
+                    )
+                  }),
+                ),
+              ])
+            : null,
 
           h("section", { class: "kfl-colab-leases-wrap" }, [
             h("h3", { class: "kfl-section-title" }, tr("colab.leasesTitle", {})),
@@ -1048,9 +1198,28 @@ export function createStudioView(store) {
                           h("div", { class: "kfl-node-title-row" }, [
                             h("span", { class: ["kfl-dot", `kfl-dot--${tone}`] }),
                             h("strong", { class: "kfl-node-alias kfl-mono" }, lease.alias || "colab"),
-                            h("span", { class: "kfl-badge kfl-badge--info" }, tr("colab.leaseRequested", { gpu: lease.requested_gpu || "T4" })),
+                            h(
+                              "span",
+                              { class: "kfl-badge kfl-badge--info" },
+                              tr("colab.leaseRequested", {
+                                gpu: lease.requested_gpu || (lease.adopted ? "CPU" : "T4"),
+                              }),
+                            ),
                             lease.actual_gpu
                               ? h("span", { class: "kfl-badge kfl-badge--ok" }, lease.actual_gpu)
+                              : null,
+                            lease.high_mem
+                              ? h("span", { class: "kfl-badge kfl-badge--info" }, tr("colab.highMemBadge", {}))
+                              : null,
+                            lease.adopted
+                              ? h(
+                                  "span",
+                                  {
+                                    class: "kfl-badge kfl-badge--warn",
+                                    "data-testid": "kfl-colab-adopted-badge",
+                                  },
+                                  tr("colab.adoptedBadge", {}),
+                                )
                               : null,
                           ]),
                           h("span", { class: ["kfl-badge", `kfl-badge--${tone}`] }, String(lease.state || "").toUpperCase()),
@@ -1126,6 +1295,19 @@ export function createStudioView(store) {
                           : null,
                         canRelease
                           ? h("div", { class: "kfl-node-actions" }, [
+                              lease.adopted
+                                ? h(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      class: "kfl-btn kfl-btn--xs",
+                                      disabled: store.state.busy || lease.state === "release_pending",
+                                      "data-testid": `kfl-colab-detach-${lease.lease_id}`,
+                                      onClick: () => handleColabDetach(lease),
+                                    },
+                                    tr("colab.detachBtn", {}),
+                                  )
+                                : null,
                               h(
                                 "button",
                                 {

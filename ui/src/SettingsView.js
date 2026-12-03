@@ -4,7 +4,7 @@
  * encrypted backend status, KV cache pinning switch, and a direct jump to Fleet Studio.
  */
 
-import { defineComponent, h, ref, watch } from "vue"
+import { defineComponent, h, onBeforeUnmount, ref } from "vue"
 import {
   ActionButton,
   SettingsGroup,
@@ -22,6 +22,7 @@ export function createSettingsView(store) {
     name: "KohakuFleetSettingsView",
     setup() {
       const owner = useOwner()
+      const unregisterOwner = store.registerOwner(owner)
       let locale = ref("en")
       try {
         locale = useLocale()
@@ -39,14 +40,9 @@ export function createSettingsView(store) {
       const forwardSsh = ref(true)
       const busy = ref(false)
 
-      watch(
-        () => owner.state.value,
-        (next) => {
-          store.attachOwner(owner)
-          if (next) store.applyState(next)
-        },
-        { immediate: true },
-      )
+      onBeforeUnmount(() => {
+        unregisterOwner()
+      })
 
       function onPresetChange(nextId) {
         presetId.value = nextId

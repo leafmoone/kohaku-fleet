@@ -21,7 +21,7 @@ class FleetColabTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "Inspect owned Colab GPU leases, acquire an authorized GPU, execute a shell command, or release by lease ID."
+        return "Inspect Colab leases, acquire a GPU or adopt a listed runtime, execute commands, and release or detach."
 
     needs_context = True
     network_hosts: tuple[str, ...] = (
@@ -42,19 +42,22 @@ class FleetColabTool(BaseTool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "acquire", "exec", "release"],
+                    "enum": ["status", "acquire", "adopt", "exec", "release"],
                 },
                 "gpu": {
                     "type": "string",
-                    "enum": ["T4", "L4", "A100"],
+                    "enum": ["T4", "L4", "A100", "G4", "H100"],
                     "default": "T4",
                 },
+                "high_mem": {"type": "boolean", "default": False},
+                "endpoint": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,160}$"},
+                "detach_only": {"type": "boolean", "default": False},
                 "alias": {"type": "string"},
                 "lease_id": {"type": "string"},
                 "max_retries": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 3,
+                    "maximum": 5,
                     "default": 2,
                 },
                 "command": {"type": "string", "maxLength": 32768},
@@ -101,7 +104,7 @@ class FleetColabTool(BaseTool):
                         result = colab_state(scope)
                         result["last_error"] = str(exc)
                         result["quota"]["stale"] = True
-            elif action in ("acquire", "exec", "release"):
+            elif action in ("acquire", "adopt", "exec", "release"):
                 result = await manager(scope).action(action, params, True)
             else:
                 raise FleetError("Invalid Fleet Colab action or parameters")

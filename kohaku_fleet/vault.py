@@ -5,8 +5,9 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
@@ -42,10 +43,8 @@ def ensure_private_dir(path: Path) -> None:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
-def restrict_windows_acl(path: Path, inherit: bool) -> None:
-    import ctypes
-    from ctypes import wintypes
-
+@cache
+def _windows_user_sid() -> str:
     try:
         whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
         result = subprocess.run(
@@ -63,10 +62,17 @@ def restrict_windows_acl(path: Path, inherit: bool) -> None:
         raise FleetError(
             "Could not determine the Windows user for a private Fleet file", 500
         )
+    return sid[0].decode("ascii")
+
+
+def restrict_windows_acl(path: Path, inherit: bool) -> None:
+    import ctypes
+    from ctypes import wintypes
+
     flags = "OICI" if inherit else ""
     descriptor = "D:P" + "".join(
         f"(A;{flags};FA;;;{principal})"
-        for principal in (sid[0].decode("ascii"), "SY", "BA")
+        for principal in (_windows_user_sid(), "SY", "BA")
     )
     buffer = ctypes.c_void_p()
     api = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -184,27 +190,22 @@ class Vault:
         return "keychain" if self._backend is not None else "file"
 
     def values(self, fleet: Fleet) -> dict[str, str]:
-        return {
-            entry.env_name: value
-            for entry in fleet.credentials
-            if (value := self.get(entry.env_name))
-        }
+        return self._read_many(env_name(entry.env_name) for entry in fleet.credentials)
 
     def node_passwords(self, fleet: Fleet) -> dict[str, str]:
+        values = self._read_many(
+            _NODE_PREFIX + alias_name(node.alias) for node in fleet.nodes
+        )
         return {
-            node.alias: password
-            for node in fleet.nodes
-            if (password := self.get_node_password(node.alias))
+            name.removeprefix(_NODE_PREFIX): value for name, value in values.items()
         }
 
     def redaction_secrets(self, fleet: Fleet) -> dict[str, str]:
-        return self.values(fleet) | {
-            _NODE_PREFIX + alias: value
-            for alias, value in self.node_passwords(fleet).items()
-        }
+        return combined_secrets(self.values(fleet), self.node_passwords(fleet))
 
     def get_node_password(self, alias: str) -> str:
-        return self._get(_NODE_PREFIX + alias_name(alias))
+        name = _NODE_PREFIX + alias_name(alias)
+        return self._read_many((name,)).get(name, "")
 
     def has_node_password(self, alias: str) -> bool:
         return bool(self.get_node_password(alias))
@@ -218,22 +219,34 @@ class Vault:
         self._set(_NODE_PREFIX + alias_name(alias), value)
 
     def get(self, name: str) -> str:
-        return self._get(env_name(name))
+        name = env_name(name)
+        return self._read_many((name,)).get(name, "")
 
-    def _get(self, name: str) -> str:
+    def _read_many(self, names: Iterable[str]) -> dict[str, str]:
+        fallback: dict | None = None
+        values: dict[str, str] = {}
         try:
-            fallback = read_object(self.path) if name.startswith(_NODE_PREFIX) else None
-            # A fallback override (including a cleared value) must supersede an older keychain entry.
-            if self._backend is not None and (fallback is None or name not in fallback):
-                value = self._backend.get_password(self.service, name)
-                if value is not None:
-                    return value
-            value = (fallback if fallback is not None else read_object(self.path)).get(
-                name, ""
-            )
-            if not isinstance(value, str) or "\x00" in value:
-                raise FleetError("Stored Fleet credential is invalid", 500)
-            return value
+            for name in names:
+                node = name.startswith(_NODE_PREFIX)
+                if node and fallback is None:
+                    fallback = read_object(self.path)
+                # A node override, even an empty one, shadows a stale keychain password.
+                if self._backend is not None and not (
+                    node and fallback is not None and name in fallback
+                ):
+                    value = self._backend.get_password(self.service, name)
+                    if value is not None:
+                        if value:
+                            values[name] = value
+                        continue
+                if fallback is None:
+                    fallback = read_object(self.path)
+                value = fallback.get(name, "")
+                if not isinstance(value, str) or "\x00" in value:
+                    raise FleetError("Stored Fleet credential is invalid", 500)
+                if value:
+                    values[name] = value
+            return values
         except (KeyringError, OSError, RuntimeError):
             raise FleetError("Could not read the Fleet keychain", 500) from None
 
@@ -262,6 +275,14 @@ class Vault:
                     _write_json(self.path, fallback)
             except (KeyringError, OSError, RuntimeError):
                 raise FleetError("Could not update the Fleet keychain", 500) from None
+
+
+def combined_secrets(
+    values: dict[str, str], passwords: dict[str, str]
+) -> dict[str, str]:
+    return values | {
+        _NODE_PREFIX + alias: password for alias, password in passwords.items()
+    }
 
 
 def environment(fleet: Fleet, values: dict[str, str], forward: bool) -> dict[str, str]:

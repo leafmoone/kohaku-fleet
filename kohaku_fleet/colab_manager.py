@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import random
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,7 +31,19 @@ from .vault import (
 )
 
 EMPTY_LEASE_GRACE = timedelta(seconds=15)
-GPU = Literal["T4", "L4", "A100"]
+GPU = Literal["T4", "L4", "A100", "G4", "H100"]
+_GPU_VERIFY_PATTERNS = {
+    gpu: re.compile(rf"\b{pattern}\b", re.IGNORECASE)
+    for gpu, pattern in {
+        "T4": "T4",
+        "L4": "L4",
+        "A100": "A100",
+        "G4": r"(?:G4|RTX\s+PRO\s+6000)",
+        "H100": "H100",
+    }.items()
+}
+_ACCELERATOR = Annotated[str, Field(pattern=r"^[A-Za-z0-9 _.-]{1,48}$")]
+_RUNTIME_LABEL = Annotated[str, Field(pattern=r"^[A-Za-z0-9 _.-]{0,48}$")]
 LEASE_ID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 ALIAS = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")]
 ENDPOINT = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,160}$")]
@@ -43,11 +56,27 @@ class Body(BaseModel):
 class Acquire(Body):
     gpu: GPU = "T4"
     alias: ALIAS = "colab"
-    max_retries: Annotated[int, Field(ge=0, le=3)] = 2
+    high_mem: bool = False
+    max_retries: Annotated[int, Field(ge=0, le=5)] = 2
+
+
+class ExternalRuntime(Body):
+    model_config = ConfigDict(frozen=True)
+
+    endpoint: ENDPOINT
+    accelerator: _RUNTIME_LABEL = ""
+    variant: _RUNTIME_LABEL = ""
+    shape: _RUNTIME_LABEL = ""
+
+
+class Adopt(Body):
+    endpoint: ENDPOINT
+    alias: ALIAS = "colab-web"
 
 
 class Release(Body):
     lease_id: LEASE_ID
+    detach_only: bool = False
 
 
 class Exec(Body):
@@ -72,7 +101,9 @@ class Quota(Body):
 class Lease(Body):
     lease_id: LEASE_ID
     alias: ALIAS
-    requested_gpu: GPU
+    requested_gpu: _ACCELERATOR = "T4"
+    high_mem: bool = False
+    adopted: bool = False
     actual_gpu: str = ""
     vram_total_mb: int | None = None
     state: Literal[
@@ -114,6 +145,11 @@ class Lease(Body):
         self.last_error = ""
         self.updated_at = now()
 
+    def claims(self, endpoint: str) -> bool:
+        return self.endpoint == endpoint or (
+            self.endpoint is None and endpoint not in self.excluded
+        )
+
     def params(self) -> dict:
         return {
             "expected": self.subject,
@@ -121,6 +157,8 @@ class Lease(Body):
             "excluded": self.excluded,
             "nbh": str(UUID(self.lease_id)).replace("-", "_").ljust(44, "."),
             "gpu": self.requested_gpu,
+            "high_mem": self.high_mem,
+            "adopted": self.adopted,
         }
 
 
@@ -141,11 +179,14 @@ class Snapshot(Body):
     last_error: str = ""
     quota: Quota = Field(default_factory=Quota)
     leases: list[Lease] = Field(default_factory=list)
+    external_runtimes: list[ExternalRuntime] = Field(default_factory=list)
 
     def public(self, enabled: bool) -> dict:
+        live = [lease for lease in self.leases if lease.live]
         result = self.model_dump(
             exclude={
                 "leases",
+                "external_runtimes",
                 "subject",
                 "before_login",
                 "user",
@@ -157,6 +198,13 @@ class Snapshot(Body):
         ) | {
             "enabled": enabled,
             "leases": [l.public() for l in self.leases],
+            "external_runtimes": [
+                r.model_dump()
+                for r in self.external_runtimes
+                if enabled
+                and self.auth_state == "authenticated"
+                and not any(lease.claims(r.endpoint) for lease in live)
+            ],
         }
         if (
             self.quota.observed_at
@@ -205,6 +253,17 @@ def quota_from(raw: dict, tier: str) -> Quota:
     )
 
 
+def _external_runtime(raw: object) -> ExternalRuntime:
+    try:
+        return ExternalRuntime.model_validate(raw)
+    except ValidationError:
+        raise FleetError("Invalid Colab assignment metadata", 502) from None
+
+
+def _retry_delay(attempt: int) -> float:
+    return min(30.0, 2.0 * 2**attempt) + random.uniform(0.2, 1.2)
+
+
 class ColabManager:
     def __init__(self, scope: Scope) -> None:
         self.scope = scope
@@ -235,6 +294,57 @@ class ColabManager:
                 return lease
         raise FleetError("Unknown lease in this Fleet scope", 404)
 
+    def _available_alias(self, s: Snapshot, alias: str) -> None:
+        if any(
+            n.alias.casefold() == alias.casefold() for n in load_fleet(self.scope).nodes
+        ):
+            raise FleetError("Alias already belongs to a Fleet node", 409)
+        if any(l.live and l.alias.casefold() == alias.casefold() for l in s.leases):
+            raise FleetError("Alias already belongs to a Colab lease", 409)
+
+    def _remember(self, s: Snapshot, lease: Lease) -> None:
+        # History pruning must never discard a handle to a possibly billable runtime.
+        s.leases = [
+            old for i, old in enumerate(s.leases) if old.live or i >= len(s.leases) - 30
+        ] + [lease]
+        s.quota.stale = True
+        self.save(s)
+
+    async def adopt(self, s: Snapshot, req: Adopt) -> dict:
+        if s.auth_state != "authenticated" or not s.subject:
+            raise FleetError("Finish binding the Colab browser profile first", 403)
+        alias = alias_name(req.alias)
+        self._available_alias(s, alias)
+        for old in s.leases:
+            if old.live and old.claims(req.endpoint):
+                raise FleetError(
+                    "Runtime already bound or allocation unresolved; refresh first", 409
+                )
+        raw = await self.auth.call(
+            "adopt", {"expected": s.subject, "endpoint": req.endpoint}
+        )
+        runtime = _external_runtime(raw)
+        if runtime.endpoint != req.endpoint:
+            raise FleetError(
+                "Colab assignment identity changed; refusing to adopt it", 409
+            )
+        lease = Lease(
+            lease_id=uuid4().hex,
+            subject=s.subject,
+            alias=alias,
+            adopted=True,
+            endpoint=runtime.endpoint,
+            requested_gpu=runtime.accelerator or "ADOPTED",
+            high_mem=runtime.shape.lower() == "hm",
+        )
+        # Keep the last confirmed summary so a local detach can expose it without a provider call.
+        s.external_runtimes = [
+            r for r in s.external_runtimes if r.endpoint != req.endpoint
+        ] + [runtime]
+        self._remember(s, lease)
+        await self.verify(s, lease)
+        return lease.public()
+
     async def refresh(self, s: Snapshot, binding: bool) -> None:
         if not binding and not s.subject:
             raise FleetError("Bind Colab using the Fleet login window first", 401)
@@ -252,6 +362,10 @@ class ColabManager:
         user = row.get("user")
         if not isinstance(user, str) or not re.fullmatch("[0-9]{1,3}", user):
             raise FleetError("Invalid Colab account selector", 502)
+        rows = row.get("assignments")
+        if not isinstance(rows, list):
+            raise FleetError("Incomplete Colab assignment inventory", 502)
+        s.external_runtimes = [_external_runtime(r) for r in rows]
         s.user = user
         s.subject = tag
         s.account_hint = "Colab · " + tag[:6]
@@ -259,9 +373,9 @@ class ColabManager:
         for lease in s.leases:
             if not lease.live:
                 continue
+            # An empty lookup after a timeout is not confirmation that no allocation is pending.
             close_empty = (
-                lease.state in ("failed", "release_pending")
-                and lease.reconciliation_delay() == 0
+                lease.state == "release_pending" and lease.reconciliation_delay() == 0
             )
             found = await self.reconcile(lease, close_empty=close_empty)
             if found and lease.state in ("allocating", "verifying", "failed"):
@@ -315,24 +429,40 @@ class ColabManager:
                 if lines
                 else None
             )
+            pattern = _GPU_VERIFY_PATTERNS.get(lease.requested_gpu)
             if (
-                not match
-                or int(match[2]) <= 0
-                or not re.search(
-                    r"(?<![A-Za-z0-9])" + lease.requested_gpu + r"(?![A-Za-z0-9])",
-                    match[1],
-                    re.IGNORECASE,
+                match
+                and int(match[2]) > 0
+                and (lease.adopted or (pattern and pattern.search(match[1])))
+            ):
+                lease.vram_total_mb = int(match[2])
+                lease.actual_gpu = f"{match[1]} ({match[2]} MiB)"
+            elif (
+                lease.adopted
+                and lease.requested_gpu.upper() in ("ADOPTED", "CPU", "NONE")
+                and r.get("ok") is False
+                and (
+                    r.get("exit_code") in (100, 127)
+                    or "no devices were found" in str(r.get("stderr", "")).lower()
                 )
             ):
+                # A completed shell job on a CPU runtime does not require nvidia-smi.
+                lease.actual_gpu, lease.vram_total_mb = "CPU / No GPU", None
+            else:
                 raise FleetError(
                     "Requested GPU did not pass hardware verification", 409
                 )
-        except FleetError as exc:
-            lease.last_error = str(exc)
-            await self.release(s, lease)
-            raise
-        lease.vram_total_mb = int(match[2])
-        lease.actual_gpu = f"{match[1]} ({match[2]} MiB)"
+        except Exception as exc:  # noqa: BLE001 - Kernel transport errors may contain connection credentials.
+            err = (
+                exc
+                if isinstance(exc, FleetError)
+                else FleetError("Colab kernel verification interrupted", 502)
+            )
+            lease.state, lease.last_error = "failed", str(err)
+            self.save(s)
+            if not lease.adopted:
+                await self.release(s, lease)
+            raise err from None
         lease.state = "kernel_ready"
         lease.last_error = ""
         lease.updated_at = now()
@@ -342,12 +472,13 @@ class ColabManager:
         if s.auth_state != "authenticated" or not s.subject:
             raise FleetError("Finish binding the Colab browser profile first", 403)
         alias = alias_name(req.alias)
-        lease = next((l for l in s.leases if l.live), None)
+        lease = next((l for l in s.leases if l.live and not l.adopted), None)
         if lease:
             if (
                 lease.subject != s.subject
                 or lease.alias != alias
                 or lease.requested_gpu != req.gpu
+                or lease.high_mem != req.high_mem
                 or lease.state == "release_pending"
             ):
                 raise FleetError(
@@ -368,15 +499,12 @@ class ColabManager:
                 409,
             )
         else:
-            if any(
-                n.alias.casefold() == alias.casefold()
-                for n in load_fleet(self.scope).nodes
-            ):
-                raise FleetError("Alias already belongs to a Fleet node", 409)
+            self._available_alias(s, alias)
             lease = Lease(
                 lease_id=uuid4().hex,
                 alias=alias,
                 requested_gpu=req.gpu,
+                high_mem=req.high_mem,
                 subject=s.subject,
             )
             row = await self.auth.call("prepare", lease.params())
@@ -387,41 +515,56 @@ class ColabManager:
             ):
                 raise FleetError("Could not identify existing assignments", 502)
             lease.excluded = blocked
-            s.quota.stale = True
-            s.leases = s.leases[-30:] + [lease]
-            self.save(s)
+            self._remember(s, lease)
         # A notebook ID is a lookup key, not a documented POST idempotency token.
-        try:
-            row = await self.auth.call("acquire", lease.params())
-            if row.get("notSubmitted") is True:
-                lease.rejected = True
-                raise FleetError(
-                    "Inventory changed before allocation. No request submitted; review and acquire again.",
-                    409,
+        failure: FleetError | None = None
+        for attempt in range(req.max_retries + 1):
+            if failure is not None:
+                await asyncio.sleep(_retry_delay(attempt - 1))
+                try:
+                    if await self.reconcile(lease, close_empty=False):
+                        break
+                except FleetError as exc:
+                    lease.last_error = str(exc)
+                    self.save(s)
+                    raise
+                if failure.status not in (429, 503):
+                    if attempt == req.max_retries:
+                        raise failure
+                    continue
+            try:
+                row = await self.auth.call("acquire", lease.params())
+                if row.get("notSubmitted") is True:
+                    lease.rejected = attempt == 0
+                    raise FleetError(
+                        "Inventory changed before submission. Refresh and review the lease.",
+                        409,
+                    )
+                ep = row.get("endpoint")
+                if (
+                    not isinstance(ep, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", ep)
+                    or ep in lease.excluded
+                ):
+                    raise FleetError("Unexpected Colab assignment", 409)
+                lease.endpoint = ep
+                break
+            except FleetError as exc:
+                lease.state, lease.last_error, lease.updated_at = (
+                    "failed",
+                    str(exc),
+                    now(),
                 )
-            ep = row.get("endpoint")
-            if (
-                not isinstance(ep, str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", ep)
-                or ep in lease.excluded
-            ):
-                raise FleetError("Unexpected Colab assignment", 409)
-            lease.endpoint = ep
-        except FleetError as exc:
-            lease.state = "failed"
-            lease.updated_at = now()
-            lease.last_error = str(exc)
-            if exc.status == 412:
-                lease.rejected = True
-            self.save(s)
-            if lease.rejected or exc.status not in (429, 502, 503, 504):
-                raise
-            for attempt in range(req.max_retries):
-                await asyncio.sleep(2**attempt)
-                if await self.reconcile(lease, close_empty=False):
-                    break
-            else:
-                raise
+                if exc.status == 412 and attempt == 0:
+                    lease.rejected = True
+                self.save(s)
+                if (
+                    lease.rejected
+                    or exc.status not in (429, 502, 503, 504)
+                    or attempt == req.max_retries
+                ):
+                    raise
+                failure = exc
         await self.verify(s, lease)
         return lease.public()
 
@@ -448,6 +591,10 @@ class ColabManager:
                 raise FleetError(
                     "Release not confirmed; runtime may still be billed", 409
                 )
+        if lease.state == "released":
+            s.external_runtimes = [
+                r for r in s.external_runtimes if r.endpoint != lease.endpoint
+            ]
         self.save(s)
 
     async def execute(self, s: Snapshot, req: Exec) -> dict:
@@ -500,6 +647,7 @@ class ColabManager:
             "status",
             "refresh_status",
             "acquire",
+            "adopt",
             "exec",
             "release",
         ):
@@ -513,10 +661,13 @@ class ColabManager:
         s = None
         try:
             s = self.load()
-            if action not in ("acquire", "release", "exec") and payload:
+            if action not in ("acquire", "adopt", "release", "exec") and payload:
                 raise FleetError("Unexpected Colab parameters")
             if action == "status":
                 return s.public(True)
+            release_req = (
+                Release.model_validate(payload) if action == "release" else None
+            )
             if self.auth.pending_login and self.auth.login_id != s.login_id:
                 self.auth.close()
             if owned_login is not None and s.login_id != owned_login:
@@ -579,7 +730,16 @@ class ColabManager:
                 if cancelled:
                     raise asyncio.CancelledError
                 return self.state()
-            elif action in ("refresh_status", "acquire", "exec", "release"):
+            elif release_req and release_req.detach_only:
+                lease = self.target(s, release_req.lease_id, None)
+                if not lease.adopted:
+                    raise FleetError(
+                        "Only adopted runtimes can be detached without releasing them",
+                        400,
+                    )
+                lease.mark_released()
+                s.quota.stale = True
+            elif action in ("refresh_status", "acquire", "adopt", "exec", "release"):
                 if s.auth_state == "logging_in":
                     raise FleetError(
                         "Close the Colab browser window and finish or cancel login first",
@@ -604,19 +764,20 @@ class ColabManager:
                         self.save(s)
                     if action == "refresh_status":
                         await self.refresh(s, False)
-                    elif action == "acquire":
-                        out = await self.acquire(s, Acquire.model_validate(payload))
+                    elif action in ("acquire", "adopt"):
+                        out = (
+                            await self.acquire(s, Acquire.model_validate(payload))
+                            if action == "acquire"
+                            else await self.adopt(s, Adopt.model_validate(payload))
+                        )
                         s.last_error = ""
                         self.save(s)
                         return out
                     elif action == "exec":
                         return await self.execute(s, Exec.model_validate(payload))
-                    else:
+                    elif release_req:
                         await self.release(
-                            s,
-                            self.target(
-                                s, Release.model_validate(payload).lease_id, None
-                            ),
+                            s, self.target(s, release_req.lease_id, None)
                         )
             else:
                 raise FleetError("Unknown Colab action")
