@@ -3,26 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from subprocess import DEVNULL, Popen
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 from filelock import FileLock, Timeout
 from kohakuterrarium.browser.errors import (
     BrowserError,
     BrowserLaunchError,
+    BrowserTimeoutError,
     BrowserUnavailableError,
 )
 from kohakuterrarium.browser.options import BrowserOptions
+from kohakuterrarium.browser.policy import NetworkPolicy
 from kohakuterrarium.browser.profiles import ProfileClaim, claim_profile
+from kohakuterrarium.browser.proxy import FilteringProxy, Streams
 from kohakuterrarium.browser.session import BrowserSession
 
 from .colab_browser import (
@@ -95,7 +102,22 @@ _PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, exc
    return assignments;
  };
  const label=v=>{if(v==null)return '';if(typeof v!=='string'||!/^[A-Za-z0-9 _.-]{0,48}$/.test(v))throw {status:502};return v;};
- const summary=r=>({endpoint:r.endpoint,accelerator:label(r.accelerator??r.acc),variant:label(r.variant),shape:label(r.shape)});
+ const enumLabel=(value,names)=>{
+   if(value===undefined)return '';
+   if(typeof value==='string')return label(value);
+   if(Number.isInteger(value) && value>=0 && value<names.length)return names[value];
+   throw {status:502};
+ };
+ const shapeLabel=value=>{
+   const shape=enumLabel(value,['standard','hm']);
+   switch(shape.toUpperCase()){
+     case 'STANDARD': case 'SHAPE_STANDARD': return 'standard';
+     case 'HIGH_RAM': case 'SHAPE_HIGHMEM': case 'HM': return 'hm';
+     default: return shape;
+   }
+ };
+ const summary=r=>({endpoint:r.endpoint,accelerator:label(r.accelerator??r.acc),
+   variant:enumLabel(r.variant,['DEFAULT','GPU','TPU']),shape:shapeLabel(r.machineShape??r.shape)});
  const usable=info=>typeof info?.url==='string' && !!info.url && typeof info.token==='string' && !!info.token;
  const unassign=async()=>{
    const path='unassign/'+encodeURIComponent(endpoint);
@@ -125,14 +147,15 @@ _PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, exc
      return reply(400);
    }
    if(!/^[\w.-]{44}$/.test(nbh)||!['T4','L4','A100','G4','H100'].includes(gpu))return reply(400);
-   const query={nbh,variant:'GPU',accelerator:gpu,...(high_mem===true?{shape:'hm'}:{})};
+   const requestHighMem=high_mem===true && gpu!=='L4';
+   const query={nbh,variant:'GPU',accelerator:gpu,...(requestHighMem?{shape:'hm'}:{})};
    const owned=await call('assign',query);
    const known=validEndpoint(owned.endpoint);
    if(known && 'nbh' in owned && owned.nbh!==nbh)return reply(409);
    if(!known && (owned.endpoint!=null || owned.nbh!==nbh || typeof owned.token!=='string' || !owned.token)) return reply(502);
    const matchesGpu=typeof owned.acc==='string' && owned.acc.toUpperCase()===gpu &&
                     typeof owned.variant==='string' && owned.variant.toUpperCase()==='GPU' &&
-                    (!high_mem || owned.shape==null || owned.shape==='hm');
+                    (!requestHighMem || owned.shape==null || owned.shape==='hm');
    if(action==='prepare'){
      if(known)return reply(409);
      if(!matchesGpu)return reply(412);
@@ -173,6 +196,86 @@ _PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, exc
    return reply(400);
  } catch(e){ return reply(Number.isInteger(e.status)?e.status:502); }
 }"""
+
+
+class _UpstreamFilteringProxy(FilteringProxy):
+    def __init__(self, policy: NetworkPolicy, upstream: SplitResult) -> None:
+        self._proxy_host = upstream.hostname
+        self._proxy_port = upstream.port or 80
+        self._auth_header = b""
+        if upstream.username is not None:
+            auth = unquote(upstream.username) + ":" + unquote(upstream.password or "")
+            self._auth_header = (
+                b"Proxy-Authorization: Basic "
+                + base64.b64encode(auth.encode())
+                + b"\r\n"
+            )
+        self._use_proxy = ContextVar("fleet_colab_connect", default=False)
+        super().__init__(policy, dialer=self._dial)
+
+    async def _open(
+        self, policy: NetworkPolicy, method: str, host: str, port: int
+    ) -> tuple[Streams, str]:
+        use_proxy = method == "CONNECT" and not await asyncio.to_thread(
+            proxy_bypass, host
+        )
+        token = self._use_proxy.set(use_proxy)
+        try:
+            # Let KT resolve, check, pin and audit the peer even when using an upstream.
+            return await super()._open(policy, method, host, port)
+        finally:
+            self._use_proxy.reset(token)
+
+    async def _dial(self, address: str, port: int) -> Streams:
+        if not self._use_proxy.get():
+            return await asyncio.open_connection(address, port)
+        peer = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+        reader, writer = await asyncio.open_connection(
+            self._proxy_host, self._proxy_port
+        )
+        try:
+            writer.write(
+                f"CONNECT {peer} HTTP/1.1\r\nHost: {peer}\r\n".encode("ascii")
+                + self._auth_header
+                + b"\r\n"
+            )
+            await writer.drain()
+            header = await reader.readuntil(b"\r\n\r\n")
+            if (
+                re.fullmatch(
+                    rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", header.split(b"\r\n", 1)[0]
+                )
+                is None
+            ):
+                raise OSError("Colab upstream proxy rejected CONNECT")
+            return reader, writer
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            writer.close()
+            raise OSError("Invalid Colab upstream proxy response") from None
+        except BaseException:
+            writer.close()
+            raise
+
+
+def _proxy_factory(policy: NetworkPolicy) -> FilteringProxy:
+    proxies = getproxies()
+    for scheme in ("https", "http"):
+        raw = proxies.get(scheme, "")
+        if raw.lower().startswith("http://"):
+            try:
+                url = urlsplit(raw)
+                if (
+                    url.hostname
+                    and url.port != 0
+                    and url.path in ("", "/")
+                    and not url.query
+                    and not url.fragment
+                ):
+                    return _UpstreamFilteringProxy(policy, url)
+            except ValueError:
+                pass
+            raise FleetError("Invalid Colab upstream HTTP proxy configuration", 502)
+    return FilteringProxy(policy)
 
 
 def find_system_browser() -> str:
@@ -273,7 +376,8 @@ class ColabAuth:
                     "allow_loopback": False,
                     "action_timeout_s": 90,
                 }
-            )
+            ),
+            proxy_factory=_proxy_factory,
         )
 
     async def _navigate(self, browser: BrowserSession, user: str) -> None:
@@ -366,6 +470,11 @@ class ColabAuth:
         )
         try:
             result = await browser.evaluate(script)
+        except BrowserTimeoutError:
+            raise FleetError(
+                "Colab request timed out; allocation may still have completed. Refresh to reconcile before retrying.",
+                504,
+            ) from None
         except (BrowserLaunchError, BrowserUnavailableError):
             raise
         except BrowserError:
