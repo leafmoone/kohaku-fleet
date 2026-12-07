@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import subprocess
+
+from kohakuterrarium.modules.tool.base import (
+    BaseTool,
+    ExecutionMode,
+    ToolContext,
+    ToolResult,
+)
+from kohakuterrarium.terrarium.creature.host_resources import host_resources_allowed
+
+from .cli_ssh import remote_command
+from .models import Fleet, FleetError, Node, Scope, flag, scope_for
+from .runtime_env import node_ssh_environment
+from .ssh_manager import export_script, ssh_args
+from .vault import Vault, environment, load_fleet, redact
+
+_MAX_OUTPUT_CHARS = 65536
+
+
+def _truncate(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit] + "\n...[truncated]", True
+
+
+def _node_summary(node: Node, secrets: dict[str, str]) -> dict[str, object]:
+    return {
+        "alias": redact(node.alias, secrets),
+        "active": node.active,
+        "is_primary": node.is_primary,
+        "gpu_label": redact(node.gpu_label, secrets),
+        "workdir": redact(node.workdir, secrets),
+        "note": redact(node.note, secrets),
+        "last_status": node.last_status,
+        "last_gpu_summary": redact(node.last_gpu_summary, secrets),
+    }
+
+
+def _list_nodes(fleet: Fleet, vault: Vault) -> dict[str, object]:
+    secrets = vault.redaction_secrets(fleet)
+    return {
+        "nodes": [_node_summary(node, secrets) for node in fleet.nodes],
+        "forwardable_credentials": sorted(
+            {
+                name
+                for entry in fleet.credentials
+                if entry.forward_to_ssh
+                for name in (entry.env_name, *entry.aliases)
+            }
+        ),
+    }
+
+
+def _exec_sync(
+    scope: Scope,
+    fleet: Fleet,
+    vault: Vault,
+    alias: str,
+    command: str,
+    no_cd: bool,
+    forward_credentials: bool,
+    timeout_sec: int,
+) -> dict[str, object]:
+    node = fleet.node(alias)
+    forwarded: dict[str, str] = {}
+    if forward_credentials:
+        forwarded = environment(fleet, vault.values(fleet), True)
+    argv = ssh_args(scope, node) + [
+        "-T",
+        node.alias,
+        remote_command(node, [command], no_cd, bool(forwarded)),
+    ]
+    env = node_ssh_environment(scope, fleet, node, node.password_auth)
+    stdin_bytes: bytes | None = None
+    if forwarded:
+        stdin_bytes = base64.b64encode(export_script(forwarded).encode()) + b"\n"
+        if len(stdin_bytes) > 65536:
+            raise FleetError("Too many credentials to forward in one SSH session")
+    try:
+        completed = subprocess.run(
+            argv,
+            input=stdin_bytes,
+            capture_output=True,
+            env=env,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        secrets = vault.redaction_secrets(fleet)
+        stdout_raw = (
+            exc.stdout.decode("utf-8", "replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr_raw = (
+            exc.stderr.decode("utf-8", "replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        stdout, out_trunc = _truncate(redact(stdout_raw, secrets), _MAX_OUTPUT_CHARS)
+        stderr, err_trunc = _truncate(redact(stderr_raw, secrets), _MAX_OUTPUT_CHARS)
+        return {
+            "alias": node.alias,
+            "exit_code": 124,
+            "timed_out": True,
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": out_trunc or err_trunc,
+        }
+    except OSError as exc:
+        raise FleetError(f"Could not run OpenSSH: {exc}", 500) from None
+    secrets = vault.redaction_secrets(fleet)
+    stdout_raw = completed.stdout.decode("utf-8", "replace")
+    stderr_raw = completed.stderr.decode("utf-8", "replace")
+    stdout, out_trunc = _truncate(redact(stdout_raw, secrets), _MAX_OUTPUT_CHARS)
+    stderr, err_trunc = _truncate(redact(stderr_raw, secrets), _MAX_OUTPUT_CHARS)
+    return {
+        "alias": node.alias,
+        "exit_code": completed.returncode,
+        "timed_out": False,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": out_trunc or err_trunc,
+    }
+
+
+def _parse_timeout(raw: object) -> int:
+    if raw is None:
+        return 120
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= 3600:
+        raise FleetError("timeout_sec must be an integer between 1 and 3600")
+    return raw
+
+
+class FleetSshTool(BaseTool):
+    @property
+    def tool_name(self) -> str:
+        return "fleet_ssh"
+
+    @property
+    def description(self) -> str:
+        return "List configured Fleet SSH compute nodes or run a remote shell command on a trusted node by alias."
+
+    needs_context = True
+
+    @property
+    def execution_mode(self) -> ExecutionMode:
+        return ExecutionMode.DIRECT
+
+    def get_parameters_schema(self) -> dict:
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "exec"],
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "Fleet SSH node alias (required for action='exec').",
+                },
+                "command": {
+                    "type": "string",
+                    "maxLength": 32768,
+                    "description": "Remote shell command to execute (required for action='exec').",
+                },
+                "no_cd": {
+                    "type": "boolean",
+                    "description": "Skip changing into the node's configured workdir (default false).",
+                },
+                "forward_credentials": {
+                    "type": "boolean",
+                    "description": "Forward opted-in Fleet env credentials over SSH stdin (default false).",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Command timeout in seconds (default 120, max 3600).",
+                },
+            },
+        }
+
+    async def _execute(self, args: dict, **kwargs: object) -> ToolResult:
+        try:
+            context = kwargs.get("context")
+            if (
+                not isinstance(context, ToolContext)
+                or context.agent is None
+                or context.session is None
+                or not host_resources_allowed(context)
+                or any(
+                    k in context.runtime_services
+                    for k in ("network_policy", "write_policy")
+                )
+            ):
+                raise FleetError(
+                    "Fleet SSH requires an unsandboxed host-authorized caller", 403
+                )
+            scope = scope_for(None, False, None)
+            scope.require_ssh()
+            fleet = load_fleet(scope)
+            vault = Vault(scope)
+            params = {k: v for k, v in args.items() if k != "_tool_call_id"}
+            action = params.pop("action", None)
+            if action == "list":
+                if params:
+                    raise FleetError("fleet_ssh list takes no extra parameters")
+                result = _list_nodes(fleet, vault)
+                return ToolResult(
+                    output=json.dumps(result, ensure_ascii=False, allow_nan=False),
+                    exit_code=0,
+                )
+            if action == "exec":
+                alias = params.get("alias")
+                command = params.get("command")
+                if not isinstance(alias, str) or not alias.strip():
+                    raise FleetError("alias is required for fleet_ssh exec")
+                if not isinstance(command, str) or not command.strip():
+                    raise FleetError("command is required for fleet_ssh exec")
+                no_cd = flag(params.get("no_cd", False), "no_cd")
+                forward = flag(
+                    params.get("forward_credentials", False), "forward_credentials"
+                )
+                timeout_sec = _parse_timeout(params.get("timeout_sec"))
+                result = await asyncio.to_thread(
+                    _exec_sync,
+                    scope,
+                    fleet,
+                    vault,
+                    alias.strip(),
+                    command,
+                    no_cd,
+                    forward,
+                    timeout_sec,
+                )
+                exit_code = result["exit_code"]
+                return ToolResult(
+                    output=json.dumps(result, ensure_ascii=False, allow_nan=False),
+                    exit_code=exit_code if isinstance(exit_code, int) else 1,
+                )
+            raise FleetError("Invalid fleet_ssh action")
+        except FleetError as exc:
+            return ToolResult(error=str(exc))
+        except Exception:  # noqa: BLE001 - Never return raw internal exceptions to the agent.
+            return ToolResult(error="Could not complete Fleet SSH action")

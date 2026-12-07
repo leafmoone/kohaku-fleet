@@ -12,6 +12,7 @@ from .colab_manager import colab_state
 from .colab_tool import FleetColabTool
 from .models import Fleet, FleetError, alias_name, scope_for
 from .runtime_env import refresh_environment, refresh_vault_environment
+from .ssh_tool import FleetSshTool
 from .vault import Vault, load_fleet, redact
 
 LOG = logging.getLogger(__name__)
@@ -27,7 +28,12 @@ _DOCS = {
         "Use forward_credentials=true only for trusted code to include opted-in Fleet variables. "
         "Release by lease_id after saving outputs to terminate the runtime. For adopted leases only, detach_only=true forgets the binding without stopping the runtime or its billing."
     ),
-    "ssh": "Use `ssh <alias>` or `scp` for ordinary connections. Run `kt-ssh <alias> '<command>'` to forward opted-in credentials over SSH stdin. `--no-cd` skips the configured remote working directory.",
+    "ssh": (
+        "Use `fleet_ssh` (`action='list'` to inspect current nodes in real time, or "
+        "`action='exec'` with `alias` and `command` to run remote commands, optional "
+        "`no_cd`, `forward_credentials`, `timeout_sec`), or run `ssh <alias>` / `scp` / "
+        "`kt-ssh <alias> '<command>'` in a local shell."
+    ),
     "credentials": "Use environment variable names without echoing their values. Only enabled local credentials are injected. Only explicitly opted-in credentials are forwarded. The remote host can read its own command environment; use trusted nodes.",
 }
 
@@ -57,7 +63,7 @@ def prompt_content(fleet: Fleet, values: Mapping[str, str], host_access: bool) -
     lines = ["[Fleet & Credentials]"]
     if active:
         lines.append(
-            'Active SSH hosts (`ssh <alias>` / `scp`, or `kt-ssh <alias> "<cmd>"` to forward env credentials):'
+            'Active SSH hosts (use `fleet_ssh` tool, or `ssh <alias>` / `scp` / `kt-ssh <alias> "<cmd>"`):'
         )
         for node in active:
             details = ["PRIMARY"] if node.is_primary else []
@@ -91,7 +97,7 @@ class FleetPlugin(BasePlugin):
         self._last_summary = ""
 
     def contribute_tools(self) -> list[BaseTool]:
-        return [FleetColabTool()]
+        return [FleetSshTool(), FleetColabTool()]
 
     def doc_topics(self, context: PluginContext | None) -> list[str]:
         return list(_DOCS)
