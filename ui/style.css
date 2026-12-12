@@ -474,6 +474,23 @@
   font-size: 0.76rem;
 }
 
+.kfl-error-banner--row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+}
+
+.kfl-info-banner {
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--kfl-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--kfl-accent) 9%, transparent);
+  color: var(--kfl-text);
+  font-size: 0.76rem;
+}
+
 .kfl-result-banner {
   padding: 0.48rem 0.7rem;
   border-radius: 0.48rem;

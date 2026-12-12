@@ -190,5 +190,9 @@
   "toast.envSynced": "Synced {count} variables to \"{alias}\".",
   "toast.imported": "Imported {count} host(s) from ~/.ssh/config.",
   "toast.promptRefreshed": "Session prompt cache refreshed.",
-  "toast.deleted": "Deleted \"{name}\"."
+  "toast.deleted": "Deleted \"{name}\".",
+  "owner.loadingHint": "Loading Fleet & Vault state...",
+  "owner.loadErrorTitle": "Unable to load Fleet & Vault state: {detail}",
+  "owner.loadErrorFallback": "Backend owner did not return initial state.",
+  "owner.refreshBtn": "Refresh"
 }

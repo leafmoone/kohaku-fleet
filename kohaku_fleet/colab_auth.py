@@ -41,6 +41,36 @@ from .colab_browser import (
 from .models import FleetError, Scope
 from .vault import ensure_private_dir, restrict_windows_acl
 
+BROWSER_ERRORS = (BrowserUnavailableError, BrowserLaunchError)
+
+
+def browser_failure(exc: Exception) -> FleetError:
+    if isinstance(exc, BrowserUnavailableError):
+        cause = exc.__cause__ or exc.__context__
+        if isinstance(cause, ImportError):
+            if isinstance(cause, ModuleNotFoundError) and cause.name == "playwright":
+                return FleetError(
+                    "Install Playwright in the active KT runtime or reinstall kohaku-fleet.",
+                    503,
+                )
+            return FleetError(
+                "Repair Playwright and its dependencies in the active KT runtime.", 503
+            )
+        if re.search(
+            r"\bplaywright(?: package)?(?:, which)? (?:is )?(?:not installed|not found|missing)\b|no module named [\x27\x22]playwright[\x27\x22]",
+            str(exc),
+            re.IGNORECASE,
+        ):
+            return FleetError(
+                "Install Playwright in the active KT runtime or reinstall kohaku-fleet.",
+                503,
+            )
+    return FleetError(
+        "Managed Chromium/Chrome/Edge could not start; close conflicting Colab windows or install Chromium.",
+        503,
+    )
+
+
 COLAB = "https://colab.research.google.com"
 CLOSE_LOGIN = (
     "Please close the Colab login browser window first, then click Complete Login."

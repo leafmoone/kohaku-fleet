@@ -108,6 +108,47 @@ export function createSettingsView(store) {
 
       return () =>
         h("div", { class: "kfl-settings", "data-testid": "kfl-settings-root" }, [
+          store.state.ownerStatus === "loading"
+            ? h(
+                "div",
+                {
+                  class: "kfl-info-banner",
+                  role: "status",
+                  "data-testid": "kfl-settings-owner-loading",
+                },
+                tr("owner.loadingHint", {}),
+              )
+            : null,
+          store.state.ownerError || store.state.ownerStatus === "error"
+            ? h(
+                "div",
+                {
+                  class: "kfl-error-banner kfl-error-banner--row",
+                  role: "alert",
+                  "data-testid": "kfl-settings-owner-error",
+                },
+                [
+                  h(
+                    "span",
+                    null,
+                    tr("owner.loadErrorTitle", {
+                      detail: store.state.ownerError || tr("owner.loadErrorFallback", {}),
+                    }),
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "kfl-btn kfl-btn--xs",
+                      disabled: store.state.ownerStatus === "loading",
+                      "data-testid": "kfl-settings-owner-refresh-btn",
+                      onClick: () => void store.refreshOwnerState(),
+                    },
+                    tr("owner.refreshBtn", {}),
+                  ),
+                ],
+              )
+            : null,
           h(
             SettingsGroup,
             {

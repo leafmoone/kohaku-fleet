@@ -126,7 +126,7 @@ def _atomic_write(path: Path, data: bytes, mode: int, protect_windows: bool) -> 
 
 def read_object(path: Path) -> dict:
     try:
-        with path.open(encoding="utf-8") as stream:
+        with path.open(encoding="utf-8-sig") as stream:
             value = json.load(stream)
         if not isinstance(value, dict):
             raise TypeError

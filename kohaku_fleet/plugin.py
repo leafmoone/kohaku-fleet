@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -10,7 +11,7 @@ from kohakuterrarium.modules.tool.base import BaseTool
 
 from .colab_manager import colab_state
 from .colab_tool import FleetColabTool
-from .models import Fleet, FleetError, alias_name, scope_for
+from .models import Fleet, FleetError, Scope, alias_name, scope_for
 from .runtime_env import refresh_environment, refresh_vault_environment
 from .ssh_tool import FleetSshTool
 from .vault import Vault, load_fleet, redact
@@ -91,9 +92,11 @@ class FleetPlugin(BasePlugin):
 
     def __init__(self) -> None:
         super().__init__()
+        self._scope: Scope | None = None
         self._last_summary = ""
 
     def on_disable(self) -> None:
+        self._scope = None
         self._last_summary = ""
 
     def contribute_tools(self) -> list[BaseTool]:
@@ -106,8 +109,11 @@ class FleetPlugin(BasePlugin):
         return _DOCS.get(topic)
 
     async def on_load(self, context: PluginContext) -> None:
+        self._scope = await asyncio.to_thread(scope_for, None, False, None)
+        await asyncio.to_thread(self._initialize, self._scope)
+
+    def _initialize(self, scope: Scope) -> None:
         try:
-            scope = scope_for(None, False, None)
             if scope.multi_user:
                 refresh_environment(scope, Fleet(), {})
                 return
@@ -118,25 +124,18 @@ class FleetPlugin(BasePlugin):
 
     def get_prompt_content(self, context: PluginContext) -> str | None:
         try:
-            scope = scope_for(None, False, None)
+            scope = self._scope or scope_for(None, False, None)
             if scope.multi_user:
                 return None
-            fleet = load_fleet(scope)
             key = (scope.key, context.session_id)
-            if fleet.pin_prompt_per_session and context.session_id:
-                with _LOCK:
-                    if key not in _CACHE:
-                        prompt = prompt_content(
-                            fleet, Vault(scope).redaction_secrets(fleet), True
-                        )
-                        while len(_CACHE) >= 512:
-                            _CACHE.popitem(last=False)
-                        _CACHE[key] = prompt
+            with _LOCK:
+                if key in _CACHE:
                     self._last_summary = _CACHE[key]
-            else:
-                self._last_summary = prompt_content(
-                    fleet, Vault(scope).redaction_secrets(fleet), True
-                )
+                    return self._last_summary or None
+            fleet = load_fleet(scope)
+            self._last_summary = prompt_content(
+                fleet, Vault(scope).redaction_secrets(fleet), True
+            )
             pool = colab_state(scope)
             if pool["auth_state"] == "authenticated" or any(
                 lease["state"] != "released" for lease in pool["leases"]
@@ -145,6 +144,11 @@ class FleetPlugin(BasePlugin):
                     self._last_summary
                     + "\nColab GPU pool: use fleet_colab status (info: fleet:colab)."
                 ).strip()
+            if fleet.pin_prompt_per_session and context.session_id:
+                with _LOCK:
+                    if key not in _CACHE and len(_CACHE) >= 512:
+                        _CACHE.popitem(last=False)
+                    self._last_summary = _CACHE.setdefault(key, self._last_summary)
             return self._last_summary or None
         except FleetError as exc:
             LOG.warning("Could not render Fleet prompt (status %s)", exc.status)

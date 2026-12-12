@@ -20,9 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
+from typing import TYPE_CHECKING
 
-import paramiko
-from paramiko.auth_strategy import AuthResult, AuthStrategy
+if TYPE_CHECKING:
+    import paramiko
 
 from .models import (
     Fleet,
@@ -632,7 +633,7 @@ def probe_node(
             env=node_ssh_environment(scope, fleet, node, use_password),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=25 if use_password else 12,
             check=False,
@@ -669,7 +670,19 @@ def probe_node(
     return Probe("offline", detail="SSH connection failed")
 
 
+def _ssh_auth():
+    try:
+        from . import ssh_auth
+    except ImportError as exc:
+        raise FleetError(
+            "SSH setup needs Paramiko >=3.4; install Fleet dependencies in the active KT runtime",
+            503,
+        ) from exc
+    return ssh_auth
+
+
 def _public_key(scope: Scope, chosen: str) -> tuple[Path, str]:
+    paramiko = _ssh_auth().paramiko
     if chosen:
         path = _identity(scope, identity_path(chosen))
     else:
@@ -750,115 +763,14 @@ def _env_script(values: dict[str, str]) -> str:
     )
 
 
-class _RememberNewKey(paramiko.AutoAddPolicy):
-    def __init__(self, path: Path, alias: str) -> None:
-        self.path = path
-        self.alias = alias
-
-    def missing_host_key(self, client, hostname, key) -> None:
-        current = _read_bytes(self.path)
-        line = f"{self.alias} {key.get_name()} {key.get_base64()}\n".encode()
-        atomic_write(
-            self.path,
-            current.rstrip(b"\r\n") + (b"\n" if current else b"") + line,
-            0o600,
-        )
-        super().missing_host_key(client, hostname, key)
-
-
-def _timed_out(exc: BaseException) -> bool:
-    cause: BaseException | None = exc
-    seen = set()
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, TimeoutError):
-            return True
-        if isinstance(cause, paramiko.SSHException) and str(cause).lower().rstrip(
-            "."
-        ) in {
-            "authentication timeout",
-            "timeout opening channel",
-        }:
-            return True
-        cause = cause.__cause__ or (
-            None if cause.__suppress_context__ else cause.__context__
-        )
-    return False
-
-
-def _auth_budget(transport: paramiko.Transport, deadline: float) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError
-    transport.auth_timeout = remaining
-
-
-def _password_answers(password: str, prompts: list[tuple[str, bool]]) -> list[str]:
-    for prompt, echo in prompts:
-        label = prompt.casefold()
-        if echo or re.search(
-            r"\b(?:otp|mfa|2fa|totp|token|(?:security|verification) code|one[- ]time|passcode)\b|验证码|驗證碼",
-            label,
-        ):
-            raise paramiko.AuthenticationException(
-                "SSH requested a non-password authentication factor"
-            )
-    return [password for _ in prompts]
-
-
-class _PasswordAuth(AuthStrategy):
-    def __init__(self, user: str, password: str) -> None:
-        super().__init__(ssh_config=paramiko.SSHConfig())
-        self._user = user
-        self._password = password
-
-    def authenticate(self, transport: paramiko.Transport) -> AuthResult:
-        password = self._password
-        self._password = ""
-        deadline = time.monotonic() + _AUTH_TIMEOUT
-        try:
-            _auth_budget(transport, deadline)
-            methods = transport.auth_password(self._user, password, fallback=False)
-        except paramiko.BadAuthenticationType as exc:
-            methods = exc.allowed_types
-            if "keyboard-interactive" not in methods:
-                raise
-        except paramiko.AuthenticationException as exc:
-            if _timed_out(exc) or not transport.is_active():
-                raise
-            # A normal password rejection does not retain the allowed methods in Paramiko.
-            try:
-                _auth_budget(transport, deadline)
-                methods = transport.auth_none(self._user)
-            except paramiko.BadAuthenticationType as advertised:
-                methods = advertised.allowed_types
-            except paramiko.AuthenticationException as discovery:
-                if _timed_out(discovery):
-                    raise
-                raise exc from None
-            if "keyboard-interactive" not in methods:
-                raise
-        if transport.is_authenticated():
-            return AuthResult(strategy=self)
-        if "keyboard-interactive" in methods:
-            _auth_budget(transport, deadline)
-            transport.auth_interactive(
-                self._user,
-                lambda _title, _instructions, prompts: _password_answers(
-                    password, prompts
-                ),
-            )
-        if not transport.is_authenticated():
-            raise paramiko.AuthenticationException("Incomplete password authentication")
-        return AuthResult(strategy=self)
-
-
 def _connect_failure(exc: Exception) -> FleetError:
+    auth = _ssh_auth()
+    paramiko = auth.paramiko
     if isinstance(exc, paramiko.BadHostKeyException):
         return FleetError(
             "SSH host key mismatch in known_hosts; verify the server fingerprint", 409
         )
-    if _timed_out(exc):
+    if auth.timed_out(exc):
         return FleetError(
             "SSH connection or container gateway timed out (20s); check host, port, and container status",
             504,
@@ -879,6 +791,7 @@ def _connect_failure(exc: Exception) -> FleetError:
 
 def _node_host_keys(scope: Scope, node: Node) -> Mapping[str, paramiko.PKey]:
     path = known_hosts_path(scope)
+    paramiko = _ssh_auth().paramiko
     keys = paramiko.HostKeys(str(path)) if path.is_file() else paramiko.HostKeys()
     alias = fingerprint_alias(scope, node.alias)
     pinned = keys.lookup(alias) or keys.lookup(f"[{alias}]:{node.port}")
@@ -897,6 +810,8 @@ def _connect(
     identity: Path | None,
     strict: bool,
 ):
+    auth = _ssh_auth()
+    paramiko = auth.paramiko
     client = paramiko.SSHClient()
     proxy = None
     handshake_started = None
@@ -915,7 +830,7 @@ def _connect(
                 409,
             )
         else:
-            client.set_missing_host_key_policy(_RememberNewKey(known, alias))
+            client.set_missing_host_key_policy(auth.RememberNewKey(known, alias))
         if node.proxy_jump:
             host, port, user = host_target(node.proxy_jump)
             endpoint = f"[{node.host}]" if ":" in node.host else node.host
@@ -948,7 +863,9 @@ def _connect(
         handshake_started = time.monotonic()
         if password:
             client.connect(
-                alias, **connection, auth_strategy=_PasswordAuth(node.user, password)
+                alias,
+                **connection,
+                auth_strategy=auth.PasswordAuth(node.user, password, _AUTH_TIMEOUT),
             )
         else:
             key_filename = (
@@ -1006,6 +923,8 @@ def _drain_stderr(channel: paramiko.Channel, stderr: bytearray) -> None:
 def _remote_script(
     client: paramiko.SSHClient, lines: str, secrets: dict[str, str]
 ) -> None:
+    auth = _ssh_auth()
+    paramiko = auth.paramiko
     stderr = bytearray()
     expired = Event()
     try:
@@ -1042,7 +961,7 @@ def _remote_script(
             finally:
                 watchdog.cancel()
     except (OSError, EOFError, paramiko.SSHException) as exc:
-        if expired.is_set() or _timed_out(exc):
+        if expired.is_set() or auth.timed_out(exc):
             raise FleetError(
                 "SSH remote channel or setup command timed out (25s); check container status",
                 504,

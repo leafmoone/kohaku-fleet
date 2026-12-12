@@ -139,9 +139,15 @@ function createQuickPopoverState(store) {
     formatDockHeadline(store.state.overview, tr("dock.idle", {}), tr("dock.keysUnit", {})),
   )
   const dockBadgeText = computed(() => formatCompactFleetDockBadge(store.state.overview))
-  const pillTone = computed(() =>
-    store.state.overview.active_node_count > 0 || liveColabLeases.value.length > 0 ? "ok" : "muted",
-  )
+  const pillTone = computed(() => {
+    if (store.state.overview.active_node_count > 0 || liveColabLeases.value.length > 0) {
+      return "ok"
+    }
+    if (store.state.ownerError || store.state.ownerStatus === "error") {
+      return "danger"
+    }
+    return "muted"
+  })
 
   function updateAnchor() {
     if (!pillEl.value || typeof window === "undefined" || typeof pillEl.value.getBoundingClientRect !== "function") {
@@ -333,7 +339,48 @@ function createQuickPopoverState(store) {
             ),
           ]),
           sortedNodes.value.length === 0
-            ? h("div", { class: "kfl-popover-empty" }, tr("dock.emptyNodes", {}))
+            ? store.state.ownerStatus === "loading"
+              ? h(
+                  "div",
+                  {
+                    class: "kfl-popover-empty",
+                    role: "status",
+                    "data-testid": "kfl-pop-owner-loading",
+                  },
+                  tr("owner.loadingHint", {}),
+                )
+              : store.state.ownerError || store.state.ownerStatus === "error"
+                ? h(
+                    "div",
+                    {
+                      class: "kfl-popover-empty",
+                      role: "alert",
+                      "data-testid": "kfl-pop-owner-error",
+                    },
+                    [
+                      h("div", { class: "kfl-error-banner kfl-error-banner--row" }, [
+                        h(
+                          "span",
+                          null,
+                          tr("owner.loadErrorTitle", {
+                            detail: store.state.ownerError || tr("owner.loadErrorFallback", {}),
+                          }),
+                        ),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "kfl-btn kfl-btn--xs",
+                            disabled: store.state.ownerStatus === "loading",
+                            "data-testid": "kfl-pop-owner-refresh-btn",
+                            onClick: () => void store.refreshOwnerState(),
+                          },
+                          tr("owner.refreshBtn", {}),
+                        ),
+                      ]),
+                    ],
+                  )
+                : h("div", { class: "kfl-popover-empty" }, tr("dock.emptyNodes", {}))
             : h(
                 "ul",
                 { class: "kfl-pop-node-list" },

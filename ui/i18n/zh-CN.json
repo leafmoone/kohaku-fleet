@@ -190,5 +190,9 @@
   "toast.envSynced": "已同步 {count} 项凭证至「{alias}」。",
   "toast.imported": "已从 ~/.ssh/config 导入 {count} 台主机。",
   "toast.promptRefreshed": "已刷新当前会话提示词缓存。",
-  "toast.deleted": "已删除「{name}」。"
+  "toast.deleted": "已删除「{name}」。",
+  "owner.loadingHint": "正在加载算力与凭证状态...",
+  "owner.loadErrorTitle": "无法加载算力与凭证状态：{detail}",
+  "owner.loadErrorFallback": "后端未返回初始状态。",
+  "owner.refreshBtn": "刷新"
 }

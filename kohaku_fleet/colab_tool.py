@@ -110,7 +110,7 @@ class FleetColabTool(BaseTool):
                 raise FleetError("Invalid Fleet Colab action or parameters")
             return ToolResult(
                 output=json.dumps(result, ensure_ascii=False, allow_nan=False),
-                exit_code=0,
+                exit_code=result["exit_code"] if action == "exec" else 0,
             )
         except FleetError as exc:
             return ToolResult(error=str(exc))

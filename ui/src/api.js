@@ -25,6 +25,8 @@ export function createFleetStore(kt) {
     overview: initial.overview,
     busy: false,
     error: "",
+    ownerStatus: "absent",
+    ownerError: "",
   })
 
   const liveOwners = new Set()
@@ -70,6 +72,88 @@ export function createFleetStore(kt) {
     return null
   }
 
+  function unwrapOwnerRef(maybeRef) {
+    if (maybeRef && typeof maybeRef === "object" && "value" in maybeRef) {
+      return maybeRef.value
+    }
+    return maybeRef
+  }
+
+  function readOwnerMeta(owner) {
+    if (!owner) {
+      return { status: "absent", error: "" }
+    }
+    const rawStatus = unwrapOwnerRef(owner.status)
+    const rawError = unwrapOwnerRef(owner.error)
+    const error = typeof rawError === "string" ? rawError.trim() : ""
+    if (
+      rawStatus === "loading" ||
+      rawStatus === "ready" ||
+      rawStatus === "error" ||
+      rawStatus === "absent"
+    ) {
+      return { status: rawStatus, error }
+    }
+    if (error) {
+      return { status: "error", error }
+    }
+    if (unwrapOwnerRef(owner.state)) {
+      return { status: "ready", error: "" }
+    }
+    return { status: "absent", error: "" }
+  }
+
+  function syncOwnerMeta(preferredOwner) {
+    if (disposed || liveOwners.size === 0) {
+      state.ownerStatus = "absent"
+      state.ownerError = ""
+      return
+    }
+    if (preferredOwner && liveOwners.has(preferredOwner)) {
+      const meta = readOwnerMeta(preferredOwner)
+      if (meta.status === "ready" && !meta.error) {
+        state.ownerStatus = "ready"
+        state.ownerError = ""
+        return
+      }
+      if (meta.status === "error" || meta.error) {
+        state.ownerStatus = meta.status === "absent" ? "absent" : "error"
+        state.ownerError = meta.error
+        return
+      }
+      if (meta.status === "loading") {
+        const hasOtherReady = Array.from(liveOwners).some((other) => {
+          if (other === preferredOwner) return false
+          const otherMeta = readOwnerMeta(other)
+          return otherMeta.status === "ready" && !otherMeta.error
+        })
+        state.ownerStatus = hasOtherReady ? "ready" : "loading"
+        state.ownerError = ""
+        return
+      }
+    }
+    const owners = Array.from(liveOwners)
+    let fallbackStatus = "absent"
+    for (let i = owners.length - 1; i >= 0; i -= 1) {
+      const meta = readOwnerMeta(owners[i])
+      if (meta.status === "error" || meta.error) {
+        state.ownerStatus = meta.status === "absent" ? "absent" : "error"
+        state.ownerError = meta.error
+        return
+      }
+      if (meta.status === "ready") {
+        state.ownerStatus = "ready"
+        state.ownerError = ""
+        return
+      }
+      if (meta.status === "loading") {
+        fallbackStatus = "loading"
+      }
+    }
+    state.ownerStatus = fallbackStatus
+    state.ownerError = ""
+  }
+
   function unregisterOwner(owner) {
     if (!owner) return
     liveOwners.delete(owner)
@@ -78,31 +162,80 @@ export function createFleetStore(kt) {
       stop()
       ownerWatchStops.delete(owner)
     }
+    syncOwnerMeta(null)
   }
 
   function registerOwner(owner) {
     if (!owner) return () => {}
     if (!liveOwners.has(owner)) {
       liveOwners.add(owner)
-      if (owner.state) {
-        if (owner.state.value) {
-          applyState(owner.state.value)
-        }
-        const stop = watch(
-          () => owner.state.value,
-          (next) => {
-            if (!disposed && liveOwners.has(owner) && next) {
-              applyState(next)
-            }
-          },
-          { immediate: false },
-        )
-        ownerWatchStops.set(owner, stop)
+      const initialState = unwrapOwnerRef(owner.state)
+      if (initialState) {
+        applyState(initialState)
       }
-    } else if (owner.state && owner.state.value) {
-      applyState(owner.state.value)
+      syncOwnerMeta(owner)
+      const stop = watch(
+        () => [
+          unwrapOwnerRef(owner.state),
+          unwrapOwnerRef(owner.status),
+          unwrapOwnerRef(owner.error),
+        ],
+        ([nextState]) => {
+          if (!disposed && liveOwners.has(owner)) {
+            if (nextState) {
+              applyState(nextState)
+            }
+            syncOwnerMeta(owner)
+          }
+        },
+        { immediate: false },
+      )
+      ownerWatchStops.set(owner, stop)
+    } else {
+      const currentState = unwrapOwnerRef(owner.state)
+      if (currentState) {
+        applyState(currentState)
+      }
+      syncOwnerMeta(owner)
     }
     return () => unregisterOwner(owner)
+  }
+
+  async function refreshOwnerState() {
+    if (disposed) return null
+    const refreshable = Array.from(liveOwners).filter(
+      (owner) => owner && typeof owner.refresh === "function",
+    )
+    if (refreshable.length === 0) {
+      syncOwnerMeta(null)
+      return null
+    }
+    state.ownerStatus = "loading"
+    state.ownerError = ""
+    let caughtError = null
+    const results = await Promise.allSettled(
+      refreshable.map((owner) => Promise.resolve(owner.refresh())),
+    )
+    if (disposed) return null
+    for (const item of results) {
+      if (item.status === "rejected" && !caughtError) {
+        caughtError = item.reason
+      } else if (item.status === "fulfilled" && item.value && typeof item.value === "object") {
+        applyState(item.value)
+      }
+    }
+    for (const owner of refreshable) {
+      const nextState = unwrapOwnerRef(owner.state)
+      if (nextState && typeof nextState === "object") {
+        applyState(nextState)
+      }
+    }
+    syncOwnerMeta(null)
+    if (caughtError && !state.ownerError) {
+      state.ownerStatus = "error"
+      state.ownerError = extractApiError(caughtError, "Refresh failed")
+    }
+    return state.ownerError ? null : state.overview
   }
 
   function attachOwner(owner) {
@@ -228,6 +361,7 @@ export function createFleetStore(kt) {
     registerOwner,
     unregisterOwner,
     hasOwner,
+    refreshOwnerState,
     upsertCredential: (payload) => callOwner("upsert_credential", payload),
     toggleCredential: (payload) => callOwner("toggle_credential", payload),
     deleteCredential: (envName) => callOwner("delete_credential", { env_name: envName }),

@@ -14,7 +14,7 @@ from kohakuterrarium.modules.tool.base import (
 from kohakuterrarium.terrarium.creature.host_resources import host_resources_allowed
 
 from .cli_ssh import remote_command
-from .models import Fleet, FleetError, Node, Scope, flag, scope_for
+from .models import FleetError, Node, Scope, flag, scope_for
 from .runtime_env import node_ssh_environment
 from .ssh_manager import export_script, ssh_args
 from .vault import Vault, environment, load_fleet, redact
@@ -41,7 +41,8 @@ def _node_summary(node: Node, secrets: dict[str, str]) -> dict[str, object]:
     }
 
 
-def _list_nodes(fleet: Fleet, vault: Vault) -> dict[str, object]:
+def _list_nodes(scope: Scope) -> dict[str, object]:
+    fleet, vault = load_fleet(scope), Vault(scope)
     secrets = vault.redaction_secrets(fleet)
     return {
         "nodes": [_node_summary(node, secrets) for node in fleet.nodes],
@@ -56,16 +57,10 @@ def _list_nodes(fleet: Fleet, vault: Vault) -> dict[str, object]:
     }
 
 
-def _exec_sync(
-    scope: Scope,
-    fleet: Fleet,
-    vault: Vault,
-    alias: str,
-    command: str,
-    no_cd: bool,
-    forward_credentials: bool,
-    timeout_sec: int,
-) -> dict[str, object]:
+def _prepare_exec(
+    scope: Scope, alias: str, command: str, no_cd: bool, forward_credentials: bool
+):
+    fleet, vault = load_fleet(scope), Vault(scope)
     node = fleet.node(alias)
     forwarded: dict[str, str] = {}
     if forward_credentials:
@@ -81,51 +76,95 @@ def _exec_sync(
         stdin_bytes = base64.b64encode(export_script(forwarded).encode()) + b"\n"
         if len(stdin_bytes) > 65536:
             raise FleetError("Too many credentials to forward in one SSH session")
+    return argv, env, stdin_bytes, forwarded
+
+
+class _Capture(asyncio.SubprocessProtocol):
+    def __init__(self) -> None:
+        self.streams = {1: bytearray(), 2: bytearray()}
+        self.closed = asyncio.Event()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        # Drain both pipes even after the UTF-8 prefix and its overflow byte are full.
+        buf = self.streams[fd]
+        buf.extend(data[: 4 * _MAX_OUTPUT_CHARS + 1 - len(buf)])
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.closed.set()
+
+
+async def _run_process(
+    argv: list[str], env: dict[str, str], data: bytes | None, timeout: int
+) -> tuple[int, bool, bytes, bytes]:
     try:
-        completed = subprocess.run(
-            argv,
-            input=stdin_bytes,
-            capture_output=True,
+        process, capture = await asyncio.get_running_loop().subprocess_exec(
+            _Capture,
+            *argv,
             env=env,
-            timeout=timeout_sec,
-            check=False,
+            stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-    except subprocess.TimeoutExpired as exc:
-        secrets = vault.redaction_secrets(fleet)
-        stdout_raw = (
-            exc.stdout.decode("utf-8", "replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr_raw = (
-            exc.stderr.decode("utf-8", "replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        stdout, out_trunc = _truncate(redact(stdout_raw, secrets), _MAX_OUTPUT_CHARS)
-        stderr, err_trunc = _truncate(redact(stderr_raw, secrets), _MAX_OUTPUT_CHARS)
-        return {
-            "alias": node.alias,
-            "exit_code": 124,
-            "timed_out": True,
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": out_trunc or err_trunc,
-        }
     except OSError as exc:
-        raise FleetError(f"Could not run OpenSSH: {exc}", 500) from None
-    secrets = vault.redaction_secrets(fleet)
-    stdout_raw = completed.stdout.decode("utf-8", "replace")
-    stderr_raw = completed.stderr.decode("utf-8", "replace")
-    stdout, out_trunc = _truncate(redact(stdout_raw, secrets), _MAX_OUTPUT_CHARS)
-    stderr, err_trunc = _truncate(redact(stderr_raw, secrets), _MAX_OUTPUT_CHARS)
+        raise FleetError(
+            f"Could not start local OpenSSH ({type(exc).__name__})", 500
+        ) from None
+    timed_out = False
+    try:
+        if data:
+            stdin = process.get_pipe_transport(0)
+            assert isinstance(stdin, asyncio.WriteTransport)
+            stdin.write(data)
+            stdin.close()
+        async with asyncio.timeout(timeout):
+            await capture.closed.wait()
+    except TimeoutError:
+        timed_out = True
+    finally:
+        # Close our pipes (including copies inherited by helpers) and reap the local SSH child.
+        process.close()
+        await capture.closed.wait()
+    code = process.get_returncode()
+    assert code is not None
+    return (
+        (124 if timed_out else code),
+        timed_out,
+        bytes(capture.streams[1]),
+        bytes(capture.streams[2]),
+    )
+
+
+def _output(raw: bytes, secrets: dict[str, str]) -> tuple[str, bool]:
+    text = redact(raw.decode("utf-8", "replace"), secrets)
+    if len(raw) > 4 * _MAX_OUTPUT_CHARS:
+        # A secret may straddle the capture boundary. Do not expose its partial suffix.
+        overlap = max(map(len, secrets.values()), default=0)
+        return text[
+            : min(_MAX_OUTPUT_CHARS, max(0, len(text) - overlap))
+        ] + "\n...[truncated]", True
+    return _truncate(text, _MAX_OUTPUT_CHARS)
+
+
+def _result(
+    scope: Scope,
+    alias: str,
+    forwarded: dict[str, str],
+    result: tuple[int, bool, bytes, bytes],
+) -> dict[str, object]:
+    current = Vault(scope).redaction_secrets(load_fleet(scope))
+    secrets = {
+        str(i): v for i, v in enumerate(set(forwarded.values()) | set(current.values()))
+    }
+    code, timed_out, out, err = result
+    stdout, a = _output(out, secrets)
+    stderr, b = _output(err, secrets)
     return {
-        "alias": node.alias,
-        "exit_code": completed.returncode,
-        "timed_out": False,
+        "alias": redact(alias, secrets),
+        "exit_code": code,
+        "timed_out": timed_out,
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": out_trunc or err_trunc,
+        "truncated": a or b,
     }
 
 
@@ -204,16 +243,14 @@ class FleetSshTool(BaseTool):
                 raise FleetError(
                     "Fleet SSH requires an unsandboxed host-authorized caller", 403
                 )
-            scope = scope_for(None, False, None)
+            scope = await asyncio.to_thread(scope_for, None, False, None)
             scope.require_ssh()
-            fleet = load_fleet(scope)
-            vault = Vault(scope)
             params = {k: v for k, v in args.items() if k != "_tool_call_id"}
             action = params.pop("action", None)
             if action == "list":
                 if params:
                     raise FleetError("fleet_ssh list takes no extra parameters")
-                result = _list_nodes(fleet, vault)
+                result = await asyncio.to_thread(_list_nodes, scope)
                 return ToolResult(
                     output=json.dumps(result, ensure_ascii=False, allow_nan=False),
                     exit_code=0,
@@ -230,16 +267,12 @@ class FleetSshTool(BaseTool):
                     params.get("forward_credentials", False), "forward_credentials"
                 )
                 timeout_sec = _parse_timeout(params.get("timeout_sec"))
+                argv, env, data, forwarded = await asyncio.to_thread(
+                    _prepare_exec, scope, alias.strip(), command, no_cd, forward
+                )
+                output = await _run_process(argv, env, data, timeout_sec)
                 result = await asyncio.to_thread(
-                    _exec_sync,
-                    scope,
-                    fleet,
-                    vault,
-                    alias.strip(),
-                    command,
-                    no_cd,
-                    forward,
-                    timeout_sec,
+                    _result, scope, alias.strip(), forwarded, output
                 )
                 exit_code = result["exit_code"]
                 return ToolResult(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -46,8 +46,7 @@ from .vault import (
 )
 
 LOG = logging.getLogger(__name__)
-_STATE_CACHE: dict[tuple[str, bool, bool, Path, Path], tuple[float, dict]] = {}
-_STATE_TTL = 2.0
+_STATE_CACHE: dict[tuple[str, bool, bool, Path, Path], Future[dict]] = {}
 _CREDENTIAL_FIELDS = ("label", "aliases", "enabled_local", "forward_to_ssh")
 _NODE_FIELDS = (
     "host",
@@ -94,7 +93,6 @@ def state_for(scope: Scope, fleet: Fleet, vault: Vault) -> dict:
     for credential in creds:
         credential["label"] = redact(credential["label"], secrets)
     return {
-        "colab": colab_state(scope),
         "storage_backend": vault.backend,
         "pin_prompt_per_session": fleet.pin_prompt_per_session,
         "ssh_pubkeys": ssh.list_ssh_pubkeys(scope) if scope.may_use_ssh else [],
@@ -136,15 +134,30 @@ def _cached_state(scope: Scope) -> dict:
         scope.config_root,
         scope.home,
     )
-    with LOCK:
-        entry = _STATE_CACHE.get(key)
-        if entry is None or time.monotonic() >= entry[0]:
-            state = state_for(scope, load_fleet(scope), Vault(scope))
-            entry = (time.monotonic() + _STATE_TTL, state)
-            if key not in _STATE_CACHE and len(_STATE_CACHE) >= 128:
-                del _STATE_CACHE[next(iter(_STATE_CACHE))]
-            _STATE_CACHE[key] = entry
-    return deepcopy(entry[1])
+    while True:
+        with LOCK:
+            entry = _STATE_CACHE.get(key)
+            build = entry is None
+            if entry is None:
+                entry = Future()
+                if len(_STATE_CACHE) >= 128:
+                    del _STATE_CACHE[next(iter(_STATE_CACHE))]
+                _STATE_CACHE[key] = entry
+        if build:
+            try:
+                entry.set_result(state_for(scope, load_fleet(scope), Vault(scope)))
+            except Exception as exc:
+                with LOCK:
+                    if _STATE_CACHE.get(key) is entry:
+                        del _STATE_CACHE[key]
+                entry.set_exception(exc)
+                raise
+        snapshot = entry.result()
+        with LOCK:
+            if _STATE_CACHE.get(key) is entry:
+                break
+    # Lease state and quota freshness can change independently from Fleet metadata.
+    return {**deepcopy(snapshot), "colab": colab_state(scope)}
 
 
 def _update_record(entries: tuple, row: Credential | Node, name: str) -> tuple:
@@ -322,7 +335,7 @@ def apply_action(scope: Scope, action: str, payload: dict) -> dict:
             clear_prompt_cache(scope.key)
         else:
             raise FleetError("Unknown Fleet action")
-        return state_for(scope, fleet, vault)
+    return _cached_state(scope)
 
 
 def import_action(
@@ -343,15 +356,12 @@ def import_action(
                 _scope_transition(scope, fleet, updated)
                 fleet = updated
                 imported = len(items)
-        return {
-            "candidates": _masked_nodes(
-                candidates,
-                vault.redaction_secrets(fleet),
-                vault.node_passwords(replace(fleet, nodes=candidates)),
-            ),
-            "imported": imported,
-            "state": state_for(scope, fleet, vault),
-        }
+        masked = _masked_nodes(
+            candidates,
+            vault.redaction_secrets(fleet),
+            vault.node_passwords(replace(fleet, nodes=candidates)),
+        )
+    return {"candidates": masked, "imported": imported, "state": _cached_state(scope)}
 
 
 def _probe_update(
@@ -388,13 +398,13 @@ def probe_action(scope: Scope, alias: str) -> dict:
             invalidate_state_cache(scope)
             fleet = _probe_update(fleet, current, probe, values)
             save_fleet(scope, fleet)
-        return {
-            "ok": probe.status == "online",
-            "status": probe.status,
-            "gpu_summary": redact(probe.gpu_summary, values),
-            "detail": redact(probe.detail, values),
-            "state": state_for(scope, fleet, vault),
-        }
+    return {
+        "ok": probe.status == "online",
+        "status": probe.status,
+        "gpu_summary": redact(probe.gpu_summary, values),
+        "detail": redact(probe.detail, values),
+        "state": _cached_state(scope),
+    }
 
 
 def bootstrap_action(
@@ -410,24 +420,42 @@ def bootstrap_action(
     result = ssh.bootstrap_node(
         scope, fleet, node, password, path, sync, environment(fleet, values, True)
     )
-    with LOCK:
-        fleet = load_fleet(scope)
-        current = fleet.node(alias)
-        if (node.host, node.port, node.user) != (
+
+    def reload_target(expected: Node) -> tuple[Fleet, Node]:
+        latest = load_fleet(scope)
+        current = latest.node(alias)
+        if (
+            expected.host,
+            expected.port,
+            expected.user,
+            expected.proxy_jump,
+            expected.identity_file,
+            expected.password_auth,
+        ) != (
             current.host,
             current.port,
             current.user,
+            current.proxy_jump,
+            current.identity_file,
+            current.password_auth,
         ):
             raise FleetError(
                 "Node changed during setup; review its connection before retrying", 409
             )
+        return latest, current
+
+    with LOCK:
+        fleet, current = reload_target(node)
         invalidate_state_cache(scope)
         if result.key_authorized:
             current = replace(current, identity_file=result.identity)
             updated = _set_node(fleet, current)
             _scope_transition(scope, fleet, updated)
             fleet = updated
-        probe = ssh.probe_node(scope, fleet, current, allow_password=False)
+    probe = ssh.probe_node(scope, fleet, current, allow_password=False)
+    with LOCK:
+        fleet, current = reload_target(current)
+        invalidate_state_cache(scope)
         auth_mode = "unverified"
         password_saved = False
         if probe.status == "online":
@@ -447,9 +475,13 @@ def bootstrap_action(
             fleet = updated
             clear_prompt_cache(scope.key)
             refresh_vault_environment(scope, fleet, vault)
-            probe = ssh.probe_node(scope, fleet, current, allow_password=True)
             auth_mode = "password_vault"
             password_saved = True
+    if password_saved:
+        probe = ssh.probe_node(scope, fleet, current, allow_password=True)
+    with LOCK:
+        fleet, current = reload_target(current)
+        invalidate_state_cache(scope)
         refresh_vault_environment(scope, fleet, vault)
         secrets = (
             vault.redaction_secrets(fleet)
@@ -459,16 +491,16 @@ def bootstrap_action(
         fleet = _probe_update(fleet, current, probe, secrets)
         save_fleet(scope, fleet)
         detail = "; ".join(part for part in (probe.detail, result.detail) if part)
-        return {
-            "ok": probe.status == "online",
-            "key_authorized": auth_mode == "key" and result.key_authorized,
-            "env_synced": result.env_synced,
-            "password_saved": password_saved,
-            "auth_mode": auth_mode,
-            "gpu_summary": redact(probe.gpu_summary, secrets),
-            "detail": redact(detail, secrets),
-            "state": state_for(scope, fleet, vault),
-        }
+    return {
+        "ok": probe.status == "online",
+        "key_authorized": auth_mode == "key" and result.key_authorized,
+        "env_synced": result.env_synced,
+        "password_saved": password_saved,
+        "auth_mode": auth_mode,
+        "gpu_summary": redact(probe.gpu_summary, secrets),
+        "detail": redact(detail, secrets),
+        "state": _cached_state(scope),
+    }
 
 
 def sync_action(scope: Scope, alias: str) -> dict:
@@ -497,6 +529,8 @@ class PackageUI(UIOwnerMixin):
     def _ready_scope(self, context: UICallContext | None) -> Scope:
         scope = _scope(context)
         # KT constructs the handler on the event loop; initialize on the first worker read instead.
+        if self._started:
+            return scope
         with LOCK:
             if not self._started and not (scope.multi_user and scope.user_id is None):
                 try:
@@ -508,7 +542,8 @@ class PackageUI(UIOwnerMixin):
                         )
                 except (OSError, FleetError) as exc:
                     LOG.warning("Fleet runtime startup failed (%s)", type(exc).__name__)
-                self._started = True
+                else:
+                    self._started = True
         return scope
 
     @staticmethod
@@ -552,7 +587,6 @@ class PackageUI(UIOwnerMixin):
         except FleetError as exc:
             error = OwnerForbiddenError if exc.status == 403 else OwnerArgumentError
             raise error(str(exc)) from None
-        await asyncio.to_thread(invalidate_state_cache, scope)
         state = await asyncio.to_thread(_cached_state, scope)
         self.ui_emit(
             "state", state, user_id=scope.user_id if scope.multi_user else None

@@ -9,16 +9,13 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID, uuid4
 
 from filelock import FileLock, Timeout
-from kohakuterrarium.browser.errors import BrowserLaunchError, BrowserUnavailableError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .colab_auth import CLOSE_LOGIN, PROFILE_BUSY, ColabAuth
 from .colab_browser import NativeLauncher
-from .colab_provider import GPU_VERIFY, kernel_exec
 from .models import FleetError, Scope, alias_name, now
 from .vault import (
     Vault,
@@ -29,6 +26,10 @@ from .vault import (
     read_object,
     redact,
 )
+
+if TYPE_CHECKING:
+    from .colab_auth import ColabAuth
+
 
 EMPTY_LEASE_GRACE = timedelta(seconds=15)
 GPU = Literal["T4", "L4", "A100", "G4", "H100"]
@@ -264,11 +265,28 @@ def _retry_delay(attempt: int) -> float:
     return min(30.0, 2.0 * 2**attempt) + random.uniform(0.2, 1.2)
 
 
+def _browser_runtime():
+    try:
+        from . import colab_auth
+    except ImportError as exc:
+        raise FleetError(
+            "Colab requires the KT browser API. Upgrade the active KT runtime to 2.2.5 or later and install Fleet dependencies.",
+            503,
+        ) from exc
+    return colab_auth
+
+
 class ColabManager:
     def __init__(self, scope: Scope) -> None:
         self.scope = scope
         self.path = scope.root / "colab_state.json"
-        self.auth = ColabAuth(scope)
+        self._auth: ColabAuth | None = None
+
+    @property
+    def auth(self) -> ColabAuth:
+        if self._auth is None:
+            self._auth = _browser_runtime().ColabAuth(self.scope)
+        return self._auth
 
     def load(self) -> Snapshot:
         try:
@@ -415,6 +433,8 @@ class ColabManager:
         self, lease: Lease, command: str, values: dict[str, str], timeout: int
     ) -> dict:
         info = await self.auth.call("connection", lease.params())
+        from .colab_provider import kernel_exec
+
         return await kernel_exec(info, command, values, timeout)
 
     async def verify(self, s: Snapshot, lease: Lease) -> None:
@@ -422,6 +442,8 @@ class ColabManager:
         lease.updated_at = now()
         self.save(s)
         try:
+            from .colab_provider import GPU_VERIFY
+
             r = await self.run_job(lease, GPU_VERIFY, {}, 30)
             lines = r["stdout"].strip().splitlines() if r["ok"] else []
             match = (
@@ -621,7 +643,9 @@ class ColabManager:
             return
         s.last_error = str(err)
         s.quota.stale = True
-        if action == "finish_login" and (s.login_id or self.auth.pending_login):
+        if action == "finish_login" and (
+            s.login_id or (self._auth and self._auth.pending_login)
+        ):
             s.auth_state = "logging_in"
         elif action == "refresh_status" and err.status in (401, 403):
             s.auth_state = "error"
@@ -632,8 +656,8 @@ class ColabManager:
         self.save(Snapshot())
 
     async def aclose(self) -> None:
-        if self.auth.pending_login:
-            await self._action("cancel_login", {}, False, self.auth.login_id)
+        if self._auth and self._auth.pending_login:
+            await self._action("cancel_login", {}, False, self._auth.login_id)
 
     async def action(self, action: str, payload: dict, agent: bool) -> dict:
         return await self._action(action, payload, agent, None)
@@ -659,6 +683,7 @@ class ColabManager:
         except Timeout:
             raise FleetError("Another Fleet Colab action is in progress", 409) from None
         s = None
+        browser = None
         try:
             s = self.load()
             if action not in ("acquire", "adopt", "release", "exec") and payload:
@@ -668,6 +693,19 @@ class ColabManager:
             release_req = (
                 Release.model_validate(payload) if action == "release" else None
             )
+            if release_req and release_req.detach_only:
+                lease = self.target(s, release_req.lease_id, None)
+                if not lease.adopted:
+                    raise FleetError(
+                        "Only adopted runtimes can be detached without releasing them",
+                        400,
+                    )
+                lease.mark_released()
+                s.quota.stale = True
+                s.last_error = ""
+                self.save(s)
+                return s.public(True)
+            browser = _browser_runtime()
             if self.auth.pending_login and self.auth.login_id != s.login_id:
                 self.auth.close()
             if owned_login is not None and s.login_id != owned_login:
@@ -699,7 +737,7 @@ class ColabManager:
             elif action == "finish_login":
                 if s.auth_state != "logging_in":
                     raise FleetError("Open the Colab login window first", 409)
-                async with self.auth.page(s.user, CLOSE_LOGIN):
+                async with self.auth.page(s.user, browser.CLOSE_LOGIN):
                     s.browser_executable = self.auth.browser_exe
                     s.browser_target = self.auth.browser_target
                     await self.refresh(s, True)
@@ -714,7 +752,7 @@ class ColabManager:
             elif action == "forget_login":
                 if any(l.live for l in s.leases):
                     if await asyncio.to_thread(self.auth.is_profile_in_use):
-                        raise FleetError(PROFILE_BUSY, 409)
+                        raise FleetError(browser.PROFILE_BUSY, 409)
                     raise FleetError(
                         "Resolve all Colab leases before forgetting login", 409
                     )
@@ -730,15 +768,6 @@ class ColabManager:
                 if cancelled:
                     raise asyncio.CancelledError
                 return self.state()
-            elif release_req and release_req.detach_only:
-                lease = self.target(s, release_req.lease_id, None)
-                if not lease.adopted:
-                    raise FleetError(
-                        "Only adopted runtimes can be detached without releasing them",
-                        400,
-                    )
-                lease.mark_released()
-                s.quota.stale = True
             elif action in ("refresh_status", "acquire", "adopt", "exec", "release"):
                 if s.auth_state == "logging_in":
                     raise FleetError(
@@ -747,11 +776,11 @@ class ColabManager:
                     )
                 if not s.subject:
                     if await asyncio.to_thread(self.auth.is_profile_in_use):
-                        raise FleetError(PROFILE_BUSY, 409)
+                        raise FleetError(browser.PROFILE_BUSY, 409)
                     raise FleetError(
                         "Finish binding your Google account in Fleet first", 401
                     )
-                async with self.auth.page(s.user, PROFILE_BUSY):
+                async with self.auth.page(s.user, browser.PROFILE_BUSY):
                     if (
                         not s.browser_executable
                         or not s.browser_target
@@ -786,36 +815,12 @@ class ColabManager:
             return self.state()
         except ValidationError:
             raise FleetError("Invalid Colab action parameters", 422) from None
-        except (BrowserUnavailableError, BrowserLaunchError) as exc:
-            # A missing Chromium error can also recommend `playwright install chromium`.
-            detail = str(exc).casefold()
-            message = "Managed Chromium/Chrome/Edge browser could not start; close conflicting Colab login windows or install Chromium."
-            if isinstance(exc, BrowserUnavailableError):
-                cause = exc.__cause__ or exc.__context__
-                missing = (
-                    re.search(
-                        r"\bplaywright(?: package)?(?:, which)? (?:is )?(?:not installed|not found|missing)\b"
-                        r"|no module named ['\"]playwright['\"]|missing (?:the )?playwright package\b",
-                        detail,
-                    )
-                    is not None
-                )
-                if isinstance(cause, ImportError):
-                    missing = (
-                        isinstance(cause, ModuleNotFoundError)
-                        and cause.name == "playwright"
-                    )
-                    if not missing:
-                        message = "Playwright could not be imported in the active KohakuTerrarium runtime; repair or reinstall playwright and its dependencies."
-                if missing:
-                    message = "Playwright is not installed in the active KohakuTerrarium runtime; install playwright or reinstall kohaku-fleet."
-            err = FleetError(message, 503)
-            self._record_error(s, action, err)
-            raise err from None
         except Exception as exc:  # noqa: BLE001 - Browser diagnostics can contain secrets.
             err = (
                 exc
                 if isinstance(exc, FleetError)
+                else browser.browser_failure(exc)
+                if browser and isinstance(exc, browser.BROWSER_ERRORS)
                 else FleetError(
                     "Colab operation interrupted; check the login, browser and network, then refresh",
                     502,
@@ -840,4 +845,12 @@ def manager(scope: Scope) -> ColabManager:
 
 
 def colab_state(scope: Scope) -> dict:
-    return Snapshot().public(False) if scope.multi_user else manager(scope).state()
+    if scope.multi_user:
+        return Snapshot().public(False)
+    try:
+        return manager(scope).state()
+    except (FleetError, ValueError, TypeError):
+        return Snapshot(
+            auth_state="error",
+            last_error="Fleet cannot read its saved Colab state. Check the Colab state file before managing leases.",
+        ).public(True)

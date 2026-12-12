@@ -9,10 +9,19 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-import psutil
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from .models import FleetError
+
+
+def _process_api():
+    try:
+        import psutil
+    except ImportError as exc:
+        raise FleetError(
+            "Install psutil in the KT runtime to manage the Colab browser profile.", 503
+        ) from exc
+    return psutil
 
 
 class NativeLauncher(BaseModel):
@@ -24,6 +33,7 @@ class NativeLauncher(BaseModel):
 
     @classmethod
     def capture(cls, pid: int) -> NativeLauncher | None:
+        psutil = _process_api()
         try:
             born = psutil.Process(pid).create_time()
         except psutil.NoSuchProcess:
@@ -33,6 +43,7 @@ class NativeLauncher(BaseModel):
         return cls(pid=pid, born=born)
 
     def running(self) -> bool:
+        psutil = _process_api()
         try:
             proc = psutil.Process(self.pid)
             return (
@@ -143,7 +154,7 @@ def _singleton_busy(path: Path) -> bool:
     host, _, pid = target.rpartition("-")
     if host != socket.gethostname() or not pid.isdecimal():
         return True
-    return psutil.pid_exists(int(pid))
+    return _process_api().pid_exists(int(pid))
 
 
 def profile_in_use(profile: Path) -> bool:
@@ -159,6 +170,7 @@ def profile_in_use(profile: Path) -> bool:
         os.path.normcase(os.path.normpath(str(path)))
         for path in (profile, profile.resolve())
     }
+    psutil = _process_api()
     for proc in psutil.process_iter(["name"]):
         name = (proc.info.get("name") or "").lower()
         if not name.startswith(

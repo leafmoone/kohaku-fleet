@@ -210,6 +210,11 @@ export const BUNDLES = Object.freeze({
     "toast.imported": "Imported {count} host(s) from ~/.ssh/config.",
     "toast.promptRefreshed": "Session prompt cache refreshed.",
     "toast.deleted": "Deleted \"{name}\".",
+
+    "owner.loadingHint": "Loading Fleet & Vault state...",
+    "owner.loadErrorTitle": "Unable to load Fleet & Vault state: {detail}",
+    "owner.loadErrorFallback": "Backend owner did not return initial state.",
+    "owner.refreshBtn": "Refresh",
   }),
   "zh-CN": Object.freeze({
     "nav.studio": "算力与凭证",
@@ -417,6 +422,11 @@ export const BUNDLES = Object.freeze({
     "toast.imported": "已从 ~/.ssh/config 导入 {count} 台主机。",
     "toast.promptRefreshed": "已刷新当前会话提示词缓存。",
     "toast.deleted": "已删除「{name}」。",
+
+    "owner.loadingHint": "正在加载算力与凭证状态...",
+    "owner.loadErrorTitle": "无法加载算力与凭证状态：{detail}",
+    "owner.loadErrorFallback": "后端未返回初始状态。",
+    "owner.refreshBtn": "刷新",
   }),
   "zh-TW": Object.freeze({
     "nav.studio": "算力與憑證",
@@ -624,6 +634,11 @@ export const BUNDLES = Object.freeze({
     "toast.imported": "已從 ~/.ssh/config 匯入 {count} 台主機。",
     "toast.promptRefreshed": "已重新整理目前工作階段提示詞快取。",
     "toast.deleted": "已刪除「{name}」。",
+
+    "owner.loadingHint": "正在載入算力與憑證狀態...",
+    "owner.loadErrorTitle": "無法載入算力與憑證狀態：{detail}",
+    "owner.loadErrorFallback": "後端未傳回初始狀態。",
+    "owner.refreshBtn": "重新整理",
   }),
 })
 

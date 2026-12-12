@@ -133,6 +133,42 @@ export function createStudioView(store) {
         return tr("nodes.statusUnknown", {})
       }
 
+      function renderOwnerLoadingBanner(testId) {
+        if (store.state.ownerStatus !== "loading") return null
+        return h(
+          "div",
+          { class: "kfl-info-banner", role: "status", "data-testid": testId },
+          tr("owner.loadingHint", {}),
+        )
+      }
+
+      function renderOwnerErrorBanner(testId, refreshTestId) {
+        if (!store.state.ownerError && store.state.ownerStatus !== "error") return null
+        const detail = store.state.ownerError || tr("owner.loadErrorFallback", {})
+        return h(
+          "div",
+          {
+            class: "kfl-error-banner kfl-error-banner--row",
+            role: "alert",
+            "data-testid": testId,
+          },
+          [
+            h("span", null, tr("owner.loadErrorTitle", { detail })),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "kfl-btn kfl-btn--xs",
+                disabled: store.state.ownerStatus === "loading",
+                "data-testid": refreshTestId,
+                onClick: () => void store.refreshOwnerState(),
+              },
+              tr("owner.refreshBtn", {}),
+            ),
+          ],
+        )
+      }
+
       function applyPreset(preset) {
         credError.value = ""
         credSecret.value = ""
@@ -458,7 +494,16 @@ export function createStudioView(store) {
             }),
           ]),
           visibleNodes.value.length === 0
-            ? h("div", { class: "kfl-empty-panel", "data-testid": "kfl-nodes-empty" }, tr("nodes.empty", {}))
+            ? store.state.nodes.length === 0 && store.state.ownerStatus === "loading"
+              ? h(
+                  "div",
+                  { class: "kfl-empty-panel", role: "status", "data-testid": "kfl-nodes-loading" },
+                  tr("owner.loadingHint", {}),
+                )
+              : store.state.nodes.length === 0 &&
+                  (store.state.ownerError || store.state.ownerStatus === "error")
+                ? renderOwnerErrorBanner("kfl-nodes-error", "kfl-nodes-refresh-btn")
+                : h("div", { class: "kfl-empty-panel", "data-testid": "kfl-nodes-empty" }, tr("nodes.empty", {}))
             : h(
                 "div",
                 { class: "kfl-node-grid", "data-testid": "kfl-node-grid" },
@@ -735,7 +780,15 @@ export function createStudioView(store) {
           ]),
 
           store.state.credentials.length === 0
-            ? h("div", { class: "kfl-empty-panel", "data-testid": "kfl-creds-empty" }, tr("creds.empty", {}))
+            ? store.state.ownerStatus === "loading"
+              ? h(
+                  "div",
+                  { class: "kfl-empty-panel", role: "status", "data-testid": "kfl-creds-loading" },
+                  tr("owner.loadingHint", {}),
+                )
+              : store.state.ownerError || store.state.ownerStatus === "error"
+                ? renderOwnerErrorBanner("kfl-creds-error", "kfl-creds-refresh-btn")
+                : h("div", { class: "kfl-empty-panel", "data-testid": "kfl-creds-empty" }, tr("creds.empty", {}))
             : h(
                 "div",
                 { class: "kfl-cred-list", "data-testid": "kfl-cred-list" },
@@ -1434,6 +1487,9 @@ export function createStudioView(store) {
               ),
             ]),
           ]),
+
+          renderOwnerLoadingBanner("kfl-owner-loading"),
+          renderOwnerErrorBanner("kfl-owner-error", "kfl-owner-refresh-btn"),
 
           store.state.error
             ? h("div", { class: "kfl-error-banner", role: "alert" }, store.state.error)
