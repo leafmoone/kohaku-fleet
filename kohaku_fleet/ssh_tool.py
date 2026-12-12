@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import re
 import subprocess
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import TemporaryDirectory
 
 from kohakuterrarium.modules.tool.base import (
     BaseTool,
@@ -16,7 +20,7 @@ from kohakuterrarium.terrarium.creature.host_resources import host_resources_all
 from .cli_ssh import remote_command
 from .models import FleetError, Node, Scope, flag, scope_for
 from .runtime_env import node_ssh_environment
-from .ssh_manager import export_script, ssh_args
+from .ssh_manager import export_script, scp_args, ssh_args
 from .vault import Vault, environment, load_fleet, redact
 
 _MAX_OUTPUT_CHARS = 65536
@@ -176,6 +180,81 @@ def _parse_timeout(raw: object) -> int:
     return raw
 
 
+def _fetch_target(context: ToolContext, remote: str, local: object) -> Path:
+    if not re.fullmatch(r"[\w./@+~ %=-]+", remote) or remote.startswith("-") or remote.endswith("/"):
+        raise FleetError("remote_path must name one file, without shell syntax or wildcards")
+    source = PurePosixPath(remote)
+    if not source.name or ".." in source.parts or remote.endswith("/."):
+        raise FleetError("remote_path must name one file without traversal")
+    root = context.working_dir
+    if local is None:
+        store = getattr(context.agent, "session_store", None)
+        if store is not None:
+            root = store.artifacts_dir
+        local = source.name
+    if not isinstance(local, str) or not local.strip() or local.endswith(("/", "\\")):
+        raise FleetError("local_path must be a relative filename")
+    path = PureWindowsPath(local)
+    if (
+        path.anchor or not path.name or not local.isprintable() or ":" in local
+        or ".." in path.parts or any(part.endswith((".", " ")) for part in path.parts)
+    ):
+        raise FleetError("local_path must be relative and stay inside the destination directory")
+    base = root.resolve()
+    parent = base.joinpath(*path.parts[:-1]).resolve()
+    target = parent / path.name
+    if not parent.is_relative_to(base) or target.is_symlink():
+        raise FleetError("local_path escapes its destination or points to a link")
+    if target.exists():
+        raise FleetError("local_path already exists; choose a new filename")
+    return target
+
+
+def _prepare_fetch(
+    scope: Scope, alias: str, remote: str, target: Path
+) -> tuple[list[str], dict[str, str], str]:
+    fleet = load_fleet(scope)
+    node = fleet.node(alias)
+    secrets = Vault(scope).redaction_secrets(fleet)
+    if any(redact(value, secrets) != value for value in (remote, str(target), node.alias)):
+        raise FleetError("Fetch paths and aliases must not contain Fleet credentials")
+    argv = [*scp_args(scope, node), f"{node.alias}:{remote}"]
+    return argv, node_ssh_environment(scope, fleet, node, node.password_auth), node.alias
+
+
+async def _fetch(scope: Scope, context: ToolContext, params: dict) -> dict[str, object]:
+    if params.keys() - {"alias", "remote_path", "local_path", "timeout_sec"}:
+        raise FleetError("fetch accepts only alias, remote_path, local_path and timeout_sec")
+    alias, remote = params.get("alias"), params.get("remote_path")
+    if not isinstance(alias, str) or not alias.strip() or not isinstance(remote, str):
+        raise FleetError("alias and remote_path are required for fleet_ssh fetch")
+    timeout = _parse_timeout(params.get("timeout_sec"))
+    target = _fetch_target(context, remote, params.get("local_path"))
+    argv, env, name = await asyncio.to_thread(_prepare_fetch, scope, alias.strip(), remote, target)
+    if context.path_guard and context.path_guard.check(str(target)):
+        raise FleetError("Fetch destination denied by the workspace path guard", 403)
+    parent = target.parent
+    if parent.resolve() != parent:
+        raise FleetError("Fetch destination changed before transfer")
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix=".fleet-") as directory:
+        staged = Path(directory) / "download"
+        code, timed_out, _, _ = await _run_process([*argv, str(staged)], env, None, timeout)
+        if timed_out:
+            raise FleetError("SCP fetch timed out; no file was saved", 504)
+        if code or not staged.is_file() or staged.is_symlink():
+            raise FleetError(f"SCP fetch failed (exit {code}); check the remote file and SSH access")
+        if parent.resolve() != parent:
+            raise FleetError("Fetch destination changed during transfer")
+        size = staged.stat().st_size
+        # Publish only complete files, without clobbering a competing writer.
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            raise FleetError("local_path already exists; choose a new filename") from None
+    return {"alias": name, "local_path": str(target), "size_bytes": size}
+
+
 class FleetSshTool(BaseTool):
     @property
     def tool_name(self) -> str:
@@ -183,7 +262,7 @@ class FleetSshTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "List configured Fleet SSH compute nodes or run a remote shell command on a trusted node by alias."
+        return "List Fleet SSH nodes, execute a command or fetch one file from a trusted node by alias."
 
     needs_context = True
 
@@ -199,11 +278,19 @@ class FleetSshTool(BaseTool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "exec"],
+                    "enum": ["list", "exec", "fetch"],
                 },
                 "alias": {
                     "type": "string",
-                    "description": "Fleet SSH node alias (required for action='exec').",
+                    "description": "Fleet SSH node alias (required for exec and fetch).",
+                },
+                "remote_path": {
+                    "type": "string",
+                    "description": "Single remote file for fetch (no patterns).",
+                },
+                "local_path": {
+                    "type": "string",
+                    "description": "New workspace-relative filename. Omit for the remote basename in session artifacts, or workspace if unattached.",
                 },
                 "command": {
                     "type": "string",
@@ -255,6 +342,9 @@ class FleetSshTool(BaseTool):
                     output=json.dumps(result, ensure_ascii=False, allow_nan=False),
                     exit_code=0,
                 )
+            if action == "fetch":
+                result = await _fetch(scope, context, params)
+                return ToolResult(output=json.dumps(result, ensure_ascii=False), exit_code=0)
             if action == "exec":
                 alias = params.get("alias")
                 command = params.get("command")

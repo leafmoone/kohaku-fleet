@@ -31,14 +31,11 @@ export function createFleetStore(kt) {
 
   const liveOwners = new Set()
   const ownerWatchStops = new Map()
+  const restLifetime = new AbortController()
   let disposed = false
 
   function pkgName() {
     return kt && kt.package ? String(kt.package) : "kohaku-fleet"
-  }
-
-  function apiBase() {
-    return `/api/ext/${encodeURIComponent(pkgName())}`
   }
 
   function applyState(rawState) {
@@ -280,29 +277,10 @@ export function createFleetStore(kt) {
 
   async function apiPost(path, body) {
     state.error = ""
-    let data = null
-    if (kt && kt.api && typeof kt.api.post === "function") {
-      const resp = await kt.api.post(path, body)
-      data = resp && resp.data !== undefined ? resp.data : resp
-    } else {
-      const resp = await fetch(`${apiBase()}${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        credentials: "same-origin",
-      })
-      if (!resp.ok) {
-        let errDetail = ""
-        try {
-          const parsedErr = await resp.json()
-          errDetail = (parsedErr && (parsedErr.detail || parsedErr.message)) || ""
-        } catch (_jsonErr) {
-          errDetail = ""
-        }
-        throw new Error(errDetail || `HTTP ${resp.status}`)
-      }
-      data = await resp.json()
-    }
+    const { signal } = restLifetime
+    const resp = await kt.api.post(path, body, { signal })
+    signal.throwIfAborted()
+    const data = resp.data
     if (data && typeof data === "object") {
       if (data.state && typeof data.state === "object") {
         applyState(data.state)
@@ -346,6 +324,7 @@ export function createFleetStore(kt) {
 
   function dispose() {
     disposed = true
+    restLifetime.abort()
     for (const stop of ownerWatchStops.values()) {
       stop()
     }
@@ -355,7 +334,6 @@ export function createFleetStore(kt) {
 
   const instance = {
     state,
-    apiBase,
     applyState,
     attachOwner,
     registerOwner,
@@ -397,13 +375,6 @@ export function createFleetStore(kt) {
 
   sharedStore = instance
   return instance
-}
-
-/**
- * Retrieve the currently active singleton Fleet store (or null after dispose).
- */
-export function getFleetStore() {
-  return sharedStore
 }
 
 /**

@@ -447,7 +447,7 @@ def _executable(name: str) -> str:
     raise FileNotFoundError(name)
 
 
-def ssh_args(scope: Scope, node: Node) -> list[str]:
+def _config_args(scope: Scope, node: Node) -> list[str]:
     scope.require_ssh()
     path = (
         scope.ssh_dir / "config"
@@ -458,7 +458,15 @@ def ssh_args(scope: Scope, node: Node) -> list[str]:
         raise FleetError(
             "Fleet SSH config is missing; re-save the node before connecting", 409
         )
-    return [_executable("ssh"), "-F", str(path)]
+    return ["-F", str(path)]
+
+
+def ssh_args(scope: Scope, node: Node) -> list[str]:
+    return [_executable("ssh"), *_config_args(scope, node)]
+
+
+def scp_args(scope: Scope, node: Node) -> list[str]:
+    return [_executable("scp"), *_config_args(scope, node), "-q", "--"]
 
 
 def _gpu_summary(output: str) -> tuple[str, str]:

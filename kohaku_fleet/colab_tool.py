@@ -10,7 +10,7 @@ from kohakuterrarium.modules.tool.base import (
 )
 from kohakuterrarium.terrarium.creature.host_resources import host_resources_allowed
 
-from .colab_manager import colab_state, manager
+from .colab_manager import GPU_OPTIONS, colab_state, manager
 from .models import FleetError, scope_for
 
 
@@ -46,8 +46,8 @@ class FleetColabTool(BaseTool):
                 },
                 "gpu": {
                     "type": "string",
-                    "enum": ["T4", "L4", "A100", "G4", "H100"],
-                    "default": "T4",
+                    "enum": list(GPU_OPTIONS),
+                    "default": GPU_OPTIONS[0],
                 },
                 "high_mem": {"type": "boolean", "default": False},
                 "endpoint": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,160}$"},

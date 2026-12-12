@@ -139,6 +139,7 @@ export function normalizeColabState(raw) {
   return {
     enabled: src.enabled !== false,
     auth_state: authState,
+    gpu_options: Array.isArray(src.gpu_options) ? src.gpu_options : [],
     account_hint: typeof src.account_hint === "string" ? src.account_hint : "",
     last_error: typeof src.last_error === "string" ? src.last_error : "",
     quota: {

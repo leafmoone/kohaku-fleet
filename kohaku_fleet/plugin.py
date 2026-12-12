@@ -9,7 +9,7 @@ from threading import RLock
 from kohakuterrarium.modules.plugin.base import BasePlugin, PluginContext
 from kohakuterrarium.modules.tool.base import BaseTool
 
-from .colab_manager import colab_state
+from .colab_manager import GPU_OPTIONS, colab_state
 from .colab_tool import FleetColabTool
 from .models import Fleet, FleetError, Scope, alias_name, scope_for
 from .runtime_env import refresh_environment, refresh_vault_environment
@@ -23,7 +23,7 @@ _DOCS = {
     "colab": (
         "Open Colab login in Fleet, sign in with the intended account in the dedicated system browser, close that window, then click Complete Login. Binding allows this single-user host agent to start billable GPU sessions. "
         "No OAuth client or additional spend configuration is required. Use status for balance, hourly rate and active lease IDs; null means unknown. "
-        "Acquire gpu=T4|L4|A100|G4 (RTX PRO 6000)|H100, with optional high_mem=true and max_retries=0..5 (default 2). "
+        f"Acquire gpu={'|'.join(GPU_OPTIONS)} (G4: RTX PRO 6000), with optional high_mem=true and max_retries=0..5 (default 2). "
         "After backoff Fleet checks assignments first; 429/503 retries only when no runtime appeared, while 502/504 are lookup-only. "
         "To use a browser runtime, adopt its exact endpoint from status.external_runtimes (default alias colab-web). Exec uses its verified kernel. "
         "Use forward_credentials=true only for trusted code to include opted-in Fleet variables. "
@@ -32,7 +32,8 @@ _DOCS = {
     "ssh": (
         "Use `fleet_ssh` (`action='list'` to inspect current nodes in real time, or "
         "`action='exec'` with `alias` and `command` to run remote commands, optional "
-        "`no_cd`, `forward_credentials`, `timeout_sec`), or run `ssh <alias>` / `scp` / "
+        "`no_cd`, `forward_credentials`, `timeout_sec`; `action='fetch'` with `alias`, `remote_path` "
+        "and optional workspace-relative `local_path` to save one file without overwriting), or run `ssh <alias>` / `scp` / "
         "`kt-ssh <alias> '<command>'` in a local shell."
     ),
     "credentials": "Use environment variable names without echoing their values. Only enabled local credentials are injected. Only explicitly opted-in credentials are forwarded. The remote host can read its own command environment; use trusted nodes.",

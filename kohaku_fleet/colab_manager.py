@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, get_args
 from uuid import UUID, uuid4
 
 from filelock import FileLock, Timeout
@@ -33,15 +33,10 @@ if TYPE_CHECKING:
 
 EMPTY_LEASE_GRACE = timedelta(seconds=15)
 GPU = Literal["T4", "L4", "A100", "G4", "H100"]
+GPU_OPTIONS: tuple[GPU, ...] = get_args(GPU)
 _GPU_VERIFY_PATTERNS = {
-    gpu: re.compile(rf"\b{pattern}\b", re.IGNORECASE)
-    for gpu, pattern in {
-        "T4": "T4",
-        "L4": "L4",
-        "A100": "A100",
-        "G4": r"(?:G4|RTX\s+PRO\s+6000)",
-        "H100": "H100",
-    }.items()
+    gpu: re.compile(r"\b(?:G4|RTX\s+PRO\s+6000)\b" if gpu == "G4" else rf"\b{gpu}\b", re.IGNORECASE)
+    for gpu in GPU_OPTIONS
 }
 _ACCELERATOR = Annotated[str, Field(pattern=r"^[A-Za-z0-9 _.-]{1,48}$")]
 _RUNTIME_LABEL = Annotated[str, Field(pattern=r"^[A-Za-z0-9 _.-]{0,48}$")]
@@ -198,6 +193,7 @@ class Snapshot(Body):
             }
         ) | {
             "enabled": enabled,
+            "gpu_options": list(GPU_OPTIONS),
             "leases": [l.public() for l in self.leases],
             "external_runtimes": [
                 r.model_dump()

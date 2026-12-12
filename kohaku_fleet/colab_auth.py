@@ -38,6 +38,7 @@ from .colab_browser import (
     profile_in_use,
     validate_pinned_browser,
 )
+from .colab_manager import GPU_OPTIONS
 from .models import FleetError, Scope
 from .vault import ensure_private_dir, restrict_windows_acl
 
@@ -176,7 +177,7 @@ _PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, exc
      if(action==='connection')return reply(200,{url:found.runtimeProxyInfo.url,token:found.runtimeProxyInfo.token});
      return reply(400);
    }
-   if(!/^[\w.-]{44}$/.test(nbh)||!['T4','L4','A100','G4','H100'].includes(gpu))return reply(400);
+   if(!/^[\w.-]{44}$/.test(nbh)||!__GPU_OPTIONS__.includes(gpu))return reply(400);
    const requestHighMem=high_mem===true && gpu!=='L4';
    const query={nbh,variant:'GPU',accelerator:gpu,...(requestHighMem?{shape:'hm'}:{})};
    const owned=await call('assign',query);
@@ -225,7 +226,7 @@ _PAGE = r"""async ({action, nbh, gpu, high_mem, adopted, endpoint, expected, exc
    if(action==='release')return await unassign();
    return reply(400);
  } catch(e){ return reply(Number.isInteger(e.status)?e.status:502); }
-}"""
+}""".replace("__GPU_OPTIONS__", json.dumps(GPU_OPTIONS))
 
 
 class _UpstreamFilteringProxy(FilteringProxy):

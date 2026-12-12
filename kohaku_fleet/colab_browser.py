@@ -82,7 +82,7 @@ def _candidates() -> Iterator[Path]:
         return
     if sys.platform == "darwin":
         for name in ("Google Chrome", "Microsoft Edge", "Chromium"):
-            for base in (Path("/Applications"), Path.home() / "Applications"):
+            for base in (Path.home() / "Applications", Path(Path.home().anchor) / "Applications"):
                 yield base / f"{name}.app" / "Contents" / "MacOS" / name
     for name in (
         "google-chrome",
@@ -94,11 +94,6 @@ def _candidates() -> Iterator[Path]:
     ):
         if exe := shutil.which(name):
             yield Path(exe)
-        yield Path("/usr/bin") / name
-    if sys.platform.startswith("linux"):
-        yield Path("/opt/google/chrome/google-chrome")
-        yield Path("/opt/microsoft/msedge/msedge")
-        yield Path("/snap/bin/chromium")
 
 
 def installed_browsers() -> Iterator[Path]:
