@@ -26,6 +26,7 @@ from .models import (
     credential_record,
     env_name,
     flag,
+    identity_path,
     node_record,
     now,
     scope_for,
@@ -448,7 +449,7 @@ def bootstrap_action(
         fleet, current = reload_target(node)
         invalidate_state_cache(scope)
         if result.key_authorized:
-            current = replace(current, identity_file=result.identity)
+            current = replace(current, identity_file=identity_path(result.identity))
             updated = _set_node(fleet, current)
             _scope_transition(scope, fleet, updated)
             fleet = updated

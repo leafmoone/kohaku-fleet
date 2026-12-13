@@ -993,6 +993,7 @@ def bootstrap_node(
 ) -> Bootstrap:
     scope.require_ssh()
     identity, public_key = _public_key(scope, pubkey_path)
+    normalized_identity = identity_path(identity.as_posix())
     auth_key = _identity(scope, node.identity_file) if node.identity_file else None
     content = (
         'mkdir -p "$HOME/.ssh"\nchmod 700 "$HOME/.ssh"\n'
@@ -1019,7 +1020,7 @@ def bootstrap_node(
             except FleetError as exc:
                 notices.append(str(exc))
     return Bootstrap(
-        str(identity),
+        normalized_identity,
         key_written,
         tuple(sorted(values)) if env_synced else (),
         env_synced,
