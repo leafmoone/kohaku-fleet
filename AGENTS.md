@@ -1,8 +1,8 @@
 # kohaku-fleet Project Guidelines
 
 ## 项目入口与职责边界
-- 项目名称：`kohaku-fleet`（面向 KohakuTerrarium 的零工具 SSH 算力机池快切与加密生态凭证热注入扩展包）。
-- 核心入口：`kohaku.yaml`（KT 扩展清单）、`pyproject.toml`、`kohaku_fleet/`（后端系统凭据加密存储、本机 `os.environ` 热注入、受管 `~/.ssh/config.d/kohaku-fleet.conf`、Paramiko 一键免密配机与 `nvidia-smi` 探卡、`kt-ssh` 无落盘环境变量管道包装器、训练保护锁插件）、`ui/`（前端算力机池与凭证保险箱工作台、设置面板及 `v2-dock` 悬浮坞快切胶囊）。
+- 项目名称：`kohaku-fleet`（面向 KohakuTerrarium 的 SSH/Colab 算力机池管理、加密凭证保险箱热注入与远端执行扩展包）。
+- 核心入口：`kohaku.yaml`（KT 扩展清单）、`pyproject.toml`、`kohaku_fleet/`（后端系统凭据与网关密码加密存储、本机 `os.environ` 热注入、受管 `~/.ssh/config.d/kohaku-fleet.conf`、Paramiko 一键免密配机与 `nvidia-smi` 探卡、`kt-ssh` 无落盘环境变量管道包装器、Colab GPU 池管理、`fleet_ssh`/`fleet_colab` 工具与训练保护锁插件）、`ui/`（前端算力机池与凭证保险箱工作台、设置面板及 `v2-dock` 悬浮坞快切胶囊）。
 - 团队协作分工：
   - 主控代理：架构设计、跨端契约协调、只读审查与真机集成验收。
   - 后端专员：唯一负责 `kohaku.yaml`、`pyproject.toml`、`README.md`、`kohaku_fleet/**` 及后端集成验证。
